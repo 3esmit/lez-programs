@@ -2256,6 +2256,7 @@ dependencies = [
  "integration-test-methods",
  "lee",
  "lee_core",
+ "mixed-counter-methods",
  "nft-methods",
  "nft_core",
  "programs",
@@ -2622,6 +2623,14 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mixed-counter-methods"
+version = "0.1.0"
+dependencies = [
+ "risc0-build",
+ "risc0-zkvm",
 ]
 
 [[package]]

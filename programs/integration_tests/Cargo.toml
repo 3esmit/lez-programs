@@ -73,5 +73,10 @@ clock_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.g
 programs = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1", features = ["artifacts"] }
 
 [dev-dependencies]
+mixed-counter-methods = { path = "../mixed_counter/methods" }
 # `MAX_GAS_EXEC`: the cap on a transaction's `gas_limit`, for the cycle measurements.
 fee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+
+[[test]]
+name = "mixed_counter"
+path = "tests/mixed_counter.rs"
