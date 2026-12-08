@@ -32,6 +32,8 @@ async fn main() -> Result<()> {
     let actors = vec![
         AccountIdentity::PrivateOwned(private).select_program_actor_state(program),
         AccountIdentity::Public(public).select_program_actor_state(program),
+        // Fee pricing reads the payer's native balance from its declared actor views.
+        AccountIdentity::Public(public).balance(),
     ];
     let (hash, _) = wallet
         .send_privacy_preserving_tx(actors, 0, borsh::to_vec(&public)?, &catalog)
