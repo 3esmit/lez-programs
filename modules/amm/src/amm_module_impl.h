@@ -17,7 +17,7 @@
 // `lez_core` wallet module (reached via modules().lez_core).
 //
 // The same surface is consumed by the QML UI (via modules().amm_module) and
-// headlessly (logoscore call amm_module ...). The swap / add-liquidity
+// headlessly (logosctl call amm_module ...). The swap / add-liquidity
 // orchestration and the backend's network-context derivation are made Qt-free
 // (std::string / LogosMap / LogosList / nlohmann::json) as the universal
 // authoring model requires.

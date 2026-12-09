@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "programs/mixed_counter/methods",
     "programs/token/core",
     "programs/token",
     "programs/token/methods",
@@ -33,6 +34,8 @@ members = [
     "programs/ata/methods",
 ]
 exclude = [
+    "programs/mixed_counter/methods/guest",
+    "programs/mixed_counter/client",
     "programs/integration_tests/methods/guest",
     "programs/token/methods/guest",
     "programs/nft/methods/guest",

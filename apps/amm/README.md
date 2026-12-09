@@ -62,13 +62,12 @@ This project requires Nix with experimental features enabled. If you haven't alr
 mkdir -p ~/.config/nix && echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
 ```
 
-Install the Logos package manager CLI globally (one-time):
+Install the development build of Logos CLI 0.4.0 for the development packages below.
 
 ```bash
-nix profile install 'github:logos-co/logos-package-manager#cli'
+nix profile install 'github:logos-co/logos-logoscore-cli/0.4.0#ctl'
+logosctl --version
 ```
-
-This makes `lgpm` available as a global command.
 
 ## Running the UI standalone
 
@@ -89,25 +88,23 @@ default.)
 
 ## Running inside Logos Basecamp
 
-This app is a UI plugin that depends on the **core wallet module**
-`lez_core` (see the Wallet / chain integration section above). Both
-have to be installed into Basecamp — the UI plugin alone will show the AMM tab
-but fail to open it with `Failed to load core dependencies for amm_ui`.
+The UI plugin depends on the wallet module `lez_core` and the AMM core module
+`amm_module`. Install both before installing the UI package.
 
 ### 1. Build the LGX packages
 
 ```bash
-# The AMM UI plugin — development variant (requires nix store at runtime)
-nix build '.#lgx' --out-link result-lgx
+# From the repository root, build the development packages for BasecampDev.
+nix build '.#amm-module-lgx' --out-link result-amm
+nix build '.#amm-ui-lgx' --out-link result-lgx
 
 # Portable variant (self-contained, works without nix)
-nix build '.#lgx-portable' --out-link result-lgx-portable
+nix build '.#amm-ui-lgx-portable' --out-link result-lgx-portable
 
-# The core wallet module it depends on. These are the same immutable upstream
-# revisions used by this app's flake, including the merged macOS Metal fix.
-nix build 'github:logos-blockchain/logos-execution-zone-module?rev=d70225ced646934d2294fd9e8f8b03615c104b80#lgx' \
+# Build the wallet package with the same revisions as the app's flake.
+nix build 'github:logos-blockchain/logos-execution-zone-module?rev=825d2a41262b9882aa0f9ca837cb03635f7980c2#lgx' \
   --override-input logos-execution-zone \
-  'github:logos-blockchain/logos-execution-zone?rev=a7e06a660940a00093b1760560d37ff84aff5a05' \
+  'github:logos-blockchain/logos-execution-zone?rev=6477ce33c311f82b962daae1583fb647b9894b39' \
   --out-link result-core
 ```
 
@@ -122,11 +119,13 @@ BASECAMP_DIR="$HOME/Library/Application Support/Logos/LogosBasecampDev"
 # Linux:
 # BASECAMP_DIR="$HOME/.local/share/Logos/LogosBasecampDev"
 
-# Install the core wallet module first (into the modules dir), then the UI plugin
-lgpm --modules-dir "$BASECAMP_DIR/modules" \
-  install --file result-core/*.lgx
-lgpm --ui-plugins-dir "$BASECAMP_DIR/plugins" \
-  install --file result-lgx/*.lgx
+# Use Basecamp's data directory as the session. Core packages go in modules/,
+# UI packages in plugins/. Stop the install daemon before reopening Basecamp.
+logosctl --config-dir "$BASECAMP_DIR" daemon start --detach
+logosctl --config-dir "$BASECAMP_DIR" package install --file result-core/*.lgx --yes
+logosctl --config-dir "$BASECAMP_DIR" package install --file result-amm/*.lgx --yes
+logosctl --config-dir "$BASECAMP_DIR" package install --file result-lgx/*.lgx --yes
+logosctl --config-dir "$BASECAMP_DIR" daemon stop
 ```
 
 > **Note:** Use matching variants throughout — dev with dev, portable with portable. Mixing variants causes loading failures. The portable build uses the `LogosBasecamp` data directory instead of `LogosBasecampDev`.
@@ -147,14 +146,12 @@ The AMM UI appears as a new tab in the Basecamp sidebar.
 
 ### Installing via the Basecamp UI
 
-Alternatively, use the built-in package manager. Install both packages — the
-core module from `result-core/` and the UI plugin from `result-lgx/`:
+Alternatively, install the same packages with the built-in package manager:
 
 1. Launch Basecamp
 2. Open Package Manager
 3. Select "Install from file"
-4. Choose the core module `.lgx` from `result-core/`, then the UI plugin `.lgx`
-   from `result-lgx/`
+4. Install the `.lgx` files from `result-core/`, `result-amm/` and `result-lgx/`, in that order.
 
 The **Swap** and **Liquidity** views use the registry snapshot described below.
 A registry can supply tokens, pools and the selected network's AMM program and

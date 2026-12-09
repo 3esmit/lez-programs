@@ -3,7 +3,7 @@
 `amm_module` — the AMM business logic as a **headless Logos `core` module**
 (`interface: "universal"`). It exposes the AMM's on-chain operations so they can
 be driven identically from the QML UI (`apps/amm`, via the generated
-`modules().amm_module` caller) and from the CLI (`logoscore call amm_module …`).
+`modules().amm_module` caller) and from the CLI (`logosctl call amm_module …`).
 
 See the [Logos developer guide](https://github.com/logos-co/logos-tutorial/blob/master/logos-developer-guide.md)
 for the module framework.
@@ -69,7 +69,7 @@ See **Amount / id conventions** below.
 
 ```
 QML  ──modules().amm_module──┐        ┌── amm_ffi (Rust cdylib, JSON FFI):
-CLI  ──logoscore call────────┤        │   PDA derivation, account decode,
+CLI  ──logosctl call─────────┤        │   PDA derivation, account decode,
                              ▼        │   quote/plan math, instruction encoding
                         amm_module ───┤   — transport-independent (external_libraries)
                              │        │
@@ -102,13 +102,10 @@ for base58 inputs), so the wallet/runbook's base58 ids can be passed directly.
 - **small integer** → pass it bare: `1000`
 - **big value** (an amount above the JSON/int64 range, e.g. `1e18` base units for
   an 18-decimal token, **and** the unix-ms deadline, which is always large) →
-  pass it as a **quote-wrapped string**: `'"1000000000000000000"'`
+  pass it as a **decimal string**: `str:1000000000000000000`
 
-Why the split: `logoscore` promotes any bare number past ~2³¹ to a JSON *double*,
-which can't hold a large integer exactly. The module therefore **rejects JSON
-floats** (rather than submit a silently-rounded amount) and requires big values
-as strings, which are bit-exact. A quoted CLI arg (`'"…"'`) reaches the module
-with the quotes folded into the value; the string branch strips that wrapper.
+The module rejects JSON floats because they can lose precision. In `logosctl call`,
+the `str:` prefix sends the digits verbatim, preserving the exact amount.
 The UI passes `QString` (→ `QVariant` → string branch) and is unaffected.
 
 ## Build
@@ -124,7 +121,7 @@ nix build .#amm-module
 ## Runtime configuration
 
 These env vars are set on the **process that hosts the module** (the
-`logoscore` daemon, or Basecamp) — not on the `call`. An app that selects a
+`logosctl` daemon, or Basecamp) — not on the `call`. An app that selects a
 registry network passes the same ids through `setAmmProgramId` / `setConfigId`
 instead:
 
@@ -138,7 +135,7 @@ instead:
 (The token list config `TOKENS_CONFIG` is an **app** concern now — the module no
 longer reads it; see `apps/amm/README.md`.)
 
-## Headless usage with `logoscore`
+## Headless usage with `logosctl`
 
 ### Prerequisites
 
@@ -149,8 +146,8 @@ Have all of the following in place before staging the modules dir:
 2. **The runtime CLIs** (from their own flakes, per the developer guide):
 
    ```bash
-   nix profile install 'github:logos-co/logos-logoscore-cli'   # logoscore (daemon + client)
-   nix build 'github:logos-co/logos-module#lm'                 # lm (static plugin inspector, optional)
+   nix profile install 'github:logos-co/logos-logoscore-cli/0.4.0#ctl'
+   nix build 'github:logos-co/logos-module#lm'  # optional static plugin inspector
    ```
 
    `lm` introspects a built plugin without running it — handy to confirm the API
@@ -186,8 +183,8 @@ Have all of the following in place before staging the modules dir:
 
 ### Staging the modules directory
 
-**Core modules get no `.lgx` from the builder** (only UI modules do), so stage a
-modules directory by hand — one subdir per module, each with `manifest.json` +
+For the plugin libraries built above, stage a modules directory by hand —
+one subdir per module, each with `manifest.json` +
 `variant` + the plugin dylib (and its sibling FFI dylib, since rpath is
 `@loader_path`). The daemon discovers modules from this layout; it does **not**
 verify the manifest hashes at load time.
@@ -216,16 +213,18 @@ modules/
 }
 ```
 
-Start the daemon **with the env vars set on it**, then load the dependency
-first, then the module:
+The default session is `~/.logosctl`. For this example, run the following
+commands from the staging directory containing `modules/` and select it as
+the session. The daemon then reads `./modules` and persists data in `./data`.
 
 ```bash
-AMM_PROGRAM_ID=<deployed-amm-program-id> \
-AMM_CONFIG_ID=<amm-config-id> \
-logoscore -D -m ./modules --persistence-path ./data
+export LOGOSCTL_CONFIG_DIR="$PWD"
+AMM_PROGRAM_ID='<deployed-amm-program-id>' \
+AMM_CONFIG_ID='<amm-config-id>' \
+logosctl daemon start --detach
 
-logoscore load-module lez_core     # dependency first
-logoscore load-module amm_module
+logosctl module load lez_core     # dependency first
+logosctl module load amm_module
 ```
 
 Every other op reads on-chain through the wallet module's `get_account_public`,
@@ -233,20 +232,20 @@ which fails on a null wallet handle (surfacing as an absent pool), so open the
 wallet first — `resolvePoolAccount` then works:
 
 ```bash
-logoscore call lez_core open ~/.lee/wallet/wallet_config.json \
+logosctl call lez_core open ~/.lee/wallet/wallet_config.json \
   ~/.lee/wallet/storage.json ~/.lee/wallet/statistics.json
-logoscore call amm_module resolvePoolAccount <defA_hex> <defB_hex>
+logosctl call amm_module resolvePoolAccount '<defA_hex>' '<defB_hex>'
 ```
 
 `swapExactInput` reuses that open wallet but additionally needs it **synced**
 (nothing opens/syncs it for you headlessly). Note the amount/deadline
-conventions above — small amount bare, deadline (and any big amount) quoted:
+conventions above — small amount bare, deadline and large amounts as strings:
 
 ```bash
-logoscore call amm_module swapExactInput \
-  <defA_hex> <defB_hex> <inputHolding_hex> <outputHolding_hex> \
-  1000 1 '"32503680000000"' <feePayer_hex>
-# big amount: replace 1000 with '"1000000000000000000"'
+logosctl call amm_module swapExactInput \
+  '<defA_hex>' '<defB_hex>' '<inputHolding_hex>' '<outputHolding_hex>' \
+  1000 1 str:32503680000000 '<feePayer_hex>'
+# big amount: replace 1000 with str:1000000000000000000
 ```
 
 ### Debugging
@@ -273,9 +272,9 @@ wallet is opened.
 
 `amm_module` is a **core** module (installed into `modules/`, alongside the
 wallet module), not a UI plugin. Build its `.lgx` from the root flake and
-install with `lgpm --modules-dir …` (see `apps/amm/README.md` for the full
-three-package flow: `lez_core` + `amm_module` + the `amm_ui` UI
-plugin).
+install it with `logosctl --config-dir "$BASECAMP_DIR" package install --file result-amm/*.lgx --yes`
+while the Basecamp install daemon is running. Install `lez_core` first and the
+`amm_ui` plugin last, using the session setup in [the AMM UI guide](../../apps/amm/README.md#2-install-into-basecamp).
 
 ## QtRO / byte-string note
 
