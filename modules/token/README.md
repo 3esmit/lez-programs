@@ -1,7 +1,7 @@
 # Token core module
 
 `token_module` is a headless Logos `core` module for the LEZ Token Program. It
-has no UI. Basecamp UI modules and `logoscore` use the same generated API.
+has no UI. Basecamp UI modules and `logosctl` use the same generated API.
 
 The module supports all current Token Program instructions, including fixed or
 mintable fungibles, metadata-backed fungibles, non-fungible definitions, NFT
@@ -11,7 +11,7 @@ Token Definition, Token Holding, and Token Metadata accounts.
 ## Architecture
 
 ```text
-Basecamp UI / logoscore
+Basecamp UI / logosctl
           |
      token_module       Qt-free C++ transport/orchestration
        /      \
@@ -110,12 +110,11 @@ to lowercase.
 Raw `u128` arguments are exposed as JSON-compatible values:
 
 - small values may be passed as bare integers, for example `1000`;
-- large values must be passed to `logoscore` as quote-wrapped decimal strings,
-  for example `'"12345678901234567890123456"'`.
+- for large values, pass a decimal string to `logosctl`, for example
+  `str:12345678901234567890123456`.
 
-The CLI converts large bare numbers to floating point. The module rejects all
-floats instead of submitting a rounded amount. A UI should always pass raw
-amounts as decimal strings.
+The `str:` prefix preserves every digit. The module rejects floats. A UI should
+always pass raw amounts as decimal strings.
 
 ## Fresh account workflow
 
@@ -123,7 +122,7 @@ Creation, explicit initialization, and NFT printing require fresh public wallet
 accounts. Create each one before calling the token method:
 
 ```bash
-logoscore call lez_core create_account_public --json
+logosctl call lez_core create_account_public --json
 ```
 
 For transfer and mint, an initialized destination needs no destination
@@ -153,16 +152,16 @@ nix build path:.#token-module -L
 
 Set `TOKEN_PROGRAM_ID` on the process hosting the module. Optionally add
 `TOKEN_PROGRAM_BIN` to check that the deployed program runs the binary you
-expect:
+expect. Run either example from the directory containing the staged `modules/`:
 
 ```bash
 # The deployed Token Program ID (base58 or 64-character hex).
 TOKEN_PROGRAM_ID=F8sGbDbjcxvJHpUQJcArEaY7EbLMVmqZgRm3fXPw3jb3 \
-  logoscore -D -m ./modules
+  logosctl --config-dir "$PWD" -D
 
 # Also verify the deployed bytecode against the exact deployable binary.
 TOKEN_PROGRAM_ID=F8sGbDbjcxvJHpUQJcArEaY7EbLMVmqZgRm3fXPw3jb3 \
-TOKEN_PROGRAM_BIN=/absolute/path/to/token.bin logoscore -D -m ./modules
+TOKEN_PROGRAM_BIN=/absolute/path/to/token.bin logosctl --config-dir "$PWD" -D
 ```
 
 Since LEZ v0.2.5 a program lives at the account its `program_loader` header
@@ -176,7 +175,7 @@ unconfigured (`config_missing`).
 Set `TOKEN_DEBUG=1` on the daemon to emit safe adapter diagnostics to module
 stderr. Debug logging never includes wallet storage or recovery material.
 
-## Headless `logoscore` smoke test
+## Headless `logosctl` smoke test
 
 ### 1. Build both modules
 
@@ -230,18 +229,20 @@ as a single line (`darwin-arm64-dev` on arm64 macOS). The
 
 ### 3. Start the daemon and load (dependency first)
 
-Set `TOKEN_PROGRAM_ID` (and optionally `TOKEN_PROGRAM_BIN`) **on the daemon**, then load the
-dependency before the module:
+From the directory containing the staged `modules/`, select the same session
+for the daemon and client. This keeps module data in `./data`. Set
+`TOKEN_PROGRAM_ID` (and optionally `TOKEN_PROGRAM_BIN`) **on the daemon**:
 
 ```bash
+export LOGOSCTL_CONFIG_DIR="$PWD"
 TOKEN_PROGRAM_ID=F8sGbDbjcxvJHpUQJcArEaY7EbLMVmqZgRm3fXPw3jb3 \
-logoscore -D -m ./modules --persistence-path ./data
+logosctl -D --detach
 
-logoscore load-module lez_core   # dependency first
-logoscore load-module token_module
-logoscore module-info token_module --json
-logoscore call token_module programInfo --json
-logoscore call token_module inspectDefinition deadbeef --json
+logosctl module load lez_core   # dependency first
+logosctl module load token_module
+logosctl module show token_module --json
+logosctl call token_module programInfo --json
+logosctl call token_module inspectDefinition deadbeef --json
 ```
 
 The final call must return `invalid_account_id` without crashing, and
@@ -252,10 +253,10 @@ The final call must return `invalid_account_id` without crashing, and
 Open a wallet configured for the target sequencer, then pass a real account ID:
 
 ```bash
-logoscore call lez_core open \
+logosctl call lez_core open \
   /path/to/wallet_config.json /path/to/storage.json /path/to/statistics.json --json
 
-logoscore call token_module inspectDefinition \
+logosctl call token_module inspectDefinition \
   7b464ff9dd0d3bc07f7e2e0b0667ccd066d85ad12be4c79fc55687a863910aa6 --json
 ```
 
