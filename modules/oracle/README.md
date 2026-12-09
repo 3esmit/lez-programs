@@ -314,7 +314,7 @@ Module-specific aliases are `oracle-module-lgx`, `oracle-module-lgx-portable`,
 `oracle-module-install`, and `oracle-module-install-portable`. The module's local
 flake pins the same `lez_core` as the root flake.
 
-Use the development `logoscore` runtime with development module builds (or the
+Use the development `logosctl` runtime with development module builds (or the
 portable runtime with portable modules). Inspect the generated plugin, then
 start a headless daemon with both `oracle_module` and `lez_core` available in its
 installed module directories. These contain each module's `manifest.json` and
@@ -324,16 +324,23 @@ installed module directories. These contain each module's `manifest.json` and
 nix build .#oracle-module-install --out-link target/oracle-module-install
 export TWAP_ORACLE_PROGRAM_ID='<deployed oracle header address>'
 lm methods '<plugin path>/oracle_module_plugin.so' --json
-logoscore --modules-dir target/oracle-module-install/modules \
-  --modules-dir '<lez_core installation>/modules' daemon
+export LOGOSCTL_CONFIG_DIR="$PWD/target/oracle-session"
+logosctl daemon config set - <<EOF
+modules_dirs:
+  - "$PWD/target/oracle-module-install/modules"
+  - "/absolute/path/to/lez_core-install/modules"
+EOF
+logosctl -D
 ```
 
-From another terminal using the same host configuration:
+Replace the `lez_core` path above with its installed modules directory. From a
+second terminal in the repository root, select the same session:
 
 ```sh
-logoscore load-module oracle_module
-logoscore call oracle_module programInfo
-logoscore call oracle_module feedAddresses \
+export LOGOSCTL_CONFIG_DIR="$PWD/target/oracle-session"
+logosctl module load oracle_module
+logosctl call oracle_module programInfo
+logosctl call oracle_module feedAddresses \
   'json:{"priceSourceId":"<source address>","windowDurationMs":"60000"}'
 ```
 
@@ -342,17 +349,17 @@ Setting up and running a feed for a source account held by the host's wallet
 the source included:
 
 ```sh
-logoscore call oracle_module createCurrentTickAccount \
+logosctl call oracle_module createCurrentTickAccount \
   'json:{"priceSourceId":"<source>","initialPrice":"18446744073709551616","feePayerId":"<payer>"}'
-logoscore call oracle_module createPriceObservations \
+logosctl call oracle_module createPriceObservations \
   'json:{"priceSourceId":"<source>","initialTick":"0","windowDurationMs":"86400000","feePayerId":"<payer>"}'
-logoscore call oracle_module createOraclePriceAccount \
+logosctl call oracle_module createOraclePriceAccount \
   'json:{"priceSourceId":"<source>","baseAssetId":"<base>","quoteAssetId":"<quote>","initialPrice":"18446744073709551616","windowDurationMs":"86400000","feePayerId":"<payer>"}'
-logoscore call oracle_module updateCurrentTick \
+logosctl call oracle_module updateCurrentTick \
   'json:{"priceSourceId":"<source>","price":"18446744073709551616","feePayerId":"<payer>"}'
-logoscore call oracle_module recordTick \
+logosctl call oracle_module recordTick \
   'json:{"priceSourceId":"<source>","windowDurationMs":"86400000","feePayerId":"<payer>"}'
-logoscore call oracle_module publishPrice \
+logosctl call oracle_module publishPrice \
   'json:{"priceSourceId":"<source>","windowDurationMs":"86400000","feePayerId":"<payer>"}'
 ```
 

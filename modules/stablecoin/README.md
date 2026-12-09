@@ -4,7 +4,7 @@
 Program. It exposes deployment discovery, protocol-state, position, and
 position-health reads, protocol initialization, position opening, collateral
 deposits, debt repayment, collateral withdrawal, debt generation, and position
-closure through the same universal API used by `logoscore` and UI modules.
+closure through the same universal API used by `logosctl` and UI modules.
 Admin parameter and role setters and emergency freeze controls use the same
 current-state authorization and transaction path.
 
