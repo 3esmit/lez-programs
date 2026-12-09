@@ -95,7 +95,7 @@ bool jsonAmountToDecimal(const json& j, std::string& out) {
         std::string s = j.get<std::string>();
         // Trim whitespace, then a single pair of wrapping double quotes if
         // present. This is what lets an EXACT u128 above 2^53 be passed from the
-        // logoscore CLI: such a value can't be a JSON number (a bare number that
+        // logosctl CLI: such a value can't be a JSON number (a bare number that
         // large is a lossy double), so it must be a string — but the CLI folds a
         // quoted arg's quotes INTO the value (`"1e18"` arrives as the literal
         // chars "\"1e18\""). Stripping the wrapper recovers the clean digits. A
@@ -128,7 +128,7 @@ bool jsonAmountToDecimal(const json& j, std::string& out) {
         out = std::to_string(v);
         return true;
     }
-    // Reject JSON floats (and null/object/array). logoscore promotes any bare
+    // Reject JSON floats (and null/object/array). logosctl promotes any bare
     // number beyond ~2^31 to a double, so a large bare value arrives here as a
     // float — already rounded upstream. Rather than silently accept it, require
     // such big numbers as a (quote-wrapped) STRING, which is bit-exact.
