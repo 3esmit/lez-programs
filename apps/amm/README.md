@@ -62,13 +62,11 @@ This project requires Nix with experimental features enabled. If you haven't alr
 mkdir -p ~/.config/nix && echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
 ```
 
-Install the Logos package manager CLI globally (one-time):
+Install the development build of `logosctl` 0.4.0 for the local Basecamp packages:
 
 ```bash
-nix profile install 'github:logos-co/logos-package-manager#cli'
+nix profile install 'github:logos-co/logos-logoscore-cli/0.4.0#ctl'
 ```
-
-This makes `lgpm` available as a global command.
 
 ## Running the UI standalone
 
@@ -122,11 +120,12 @@ BASECAMP_DIR="$HOME/Library/Application Support/Logos/LogosBasecampDev"
 # Linux:
 # BASECAMP_DIR="$HOME/.local/share/Logos/LogosBasecampDev"
 
-# Install the core wallet module first (into the modules dir), then the UI plugin
-lgpm --modules-dir "$BASECAMP_DIR/modules" \
-  install --file result-core/*.lgx
-lgpm --ui-plugins-dir "$BASECAMP_DIR/plugins" \
-  install --file result-lgx/*.lgx
+# Use Basecamp's data directory as the session so core packages go to
+# "$BASECAMP_DIR/modules" and UI packages go to "$BASECAMP_DIR/plugins".
+logosctl --config-dir "$BASECAMP_DIR" -D --detach
+logosctl --config-dir "$BASECAMP_DIR" package install result-core/*.lgx
+logosctl --config-dir "$BASECAMP_DIR" package install result-lgx/*.lgx
+logosctl --config-dir "$BASECAMP_DIR" daemon stop
 ```
 
 > **Note:** Use matching variants throughout — dev with dev, portable with portable. Mixing variants causes loading failures. The portable build uses the `LogosBasecamp` data directory instead of `LogosBasecampDev`.
