@@ -106,6 +106,32 @@
       "required": true
     },
     {
+      "id": "risc-token-mint-authority-bin",
+      "category": "risc-zero",
+      "component": "token_mint_authority",
+      "source_kind": "guest_binary",
+      "source_attribute_or_command": "target/guest/token_mint_authority.bin",
+      "systems": ["x86_64-linux"],
+      "variant": "risc-zero",
+      "filename_template": "token_mint_authority.bin",
+      "package": "risc-zero",
+      "direct": true,
+      "required": true
+    },
+    {
+      "id": "risc-token-mint-authority-idl",
+      "category": "risc-zero",
+      "component": "token_mint_authority",
+      "source_kind": "idl",
+      "source_attribute_or_command": "artifacts/token_mint_authority-idl.json",
+      "systems": ["x86_64-linux"],
+      "variant": "idl-json",
+      "filename_template": "token_mint_authority-idl.json",
+      "package": "risc-zero",
+      "direct": true,
+      "required": true
+    },
+    {
       "id": "risc-twap-oracle-bin",
       "category": "risc-zero",
       "component": "twap_oracle",

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-This repo contains essential programs for the **Logos Execution Zone (LEZ)** — a zkVM-based execution environment built on [RISC Zero](https://risczero.com/). Programs run inside the RISC Zero zkVM (`riscv32im-risc0-zkvm-elf` target) and interact with the LEZ runtime via the `nssa_core` library from `logos-execution-zone`.
+This repo contains essential programs for the **Logos Execution Zone (LEZ)** — a zkVM-based execution environment built on [RISC Zero](https://risczero.com/). Programs run inside the RISC Zero zkVM (`riscv32im-risc0-zkvm-elf` target) and interact with the LEZ runtime via the `lee_core` library from `logos-execution-zone`.
 
 Five programs are implemented:
 - **token** — Fungible and non-fungible token program (create, mint, burn, transfer, print NFTs)
@@ -25,12 +25,18 @@ make clippy-guest
 # Run all tests (dev mode skips ZK proof generation)
 make test
 
+# Run the app (wallet, AMM, token) C++ and QML tests
+make test-apps
+
 # Run tests for a single package
 RISC0_DEV_MODE=1 cargo test -p token_program
 RISC0_DEV_MODE=1 cargo test -p amm_program
 RISC0_DEV_MODE=1 cargo test -p ata_program
 RISC0_DEV_MODE=1 cargo test -p stablecoin_program
 RISC0_DEV_MODE=1 cargo test -p twap_oracle_program
+
+# Build and run the Logos module test suites (amm, token, stablecoin, oracle)
+make test-modules
 
 # Format
 make fmt
@@ -57,6 +63,12 @@ parallel experiments. Use `RISC0_DOCKER_BUILD_NETWORK` to opt in to a custom
 Docker build network mode, such as `host`, when the default Docker build
 network is not sufficient.
 
+## CI
+
+Each program, module and app is its own CI job. `scripts/ci-plan.py` picks the jobs a PR touches (all of them on pushes to `main` or when a global file such as `Cargo.lock` changes). When adding a program or module, register it in `COMPONENTS` in that script along with every in-repo crate it builds against; the plan job fails for unregistered ones.
+
+To land a cross-cutting change one layer at a time (e.g. a LEZ bump: programs first, then module FFIs, then apps), list the components that aren't ported yet in `.github/known-broken.txt`. CI skips them and adds a warning. Remove each entry in the PR that fixes that component. Dry-run locally with `scripts/ci-plan.py --files <path>...`.
+
 ## IDL Generation
 
 Using the `idl-gen` crate (no external toolchain required — this is what CI uses):
@@ -81,9 +93,11 @@ Generated IDL files live in `artifacts/`. CI checks that every program under `*/
 
 ## Deployment
 
-`wallet` and `spel` are CLI tools that ship with the [SPEL](https://github.com/logos-co/spel.git) toolchain. `wallet` requires `NSSA_WALLET_HOME_DIR` to point to a directory containing the wallet config.
+`wallet` and `spel` are CLI tools that ship with the [SPEL](https://github.com/logos-co/spel.git) toolchain. `wallet` requires `LEE_WALLET_HOME_DIR` to point to a directory containing the wallet config.
 
-**Note:** `spel` and `wallet` may use different versions of the wallet package. If `spel --idl <IDL> <PROGRAM_FUNCTION> ...` fails, ensure `seq_poll_timeout_millis` is set in the wallet config at `~/.nssa/wallet`.
+**Note:** `spel` and `wallet` may use different versions of the wallet package. If `spel --idl <IDL> --program <PROGRAM_ID> --fee-payer <FEE_PAYER> -- <INSTRUCTION> ...` fails, ensure `seq_poll_timeout` is set in `$LEE_WALLET_HOME_DIR/wallet_config.json`.
+
+Since LEZ v0.2.5, `--program` is the program's header account id (spel rejects a binary path), and every transaction is charged: pass `--fee-payer` with a funded wallet account, or the first signer pays. spel prints `Transaction confirmed` even when the program rejected the instruction, so verify the result with `spel --idl <IDL> inspect <ACCOUNT_ID> --type <TYPE>`. `docs/testnet-runbook.md` has complete examples.
 
 For testnet and mainnet deployments, build guest binaries with the release profile in each guest manifest:
 
@@ -93,17 +107,19 @@ debug = 0
 strip = "symbols"
 ```
 
-That profile is part of program identity. After every release build, inspect the binary and update every value that depends on the ImageID before submitting transactions: deployed program IDs, client/config files, PDA-derived account addresses, AMM `token_program_id` and `twap_oracle_program_id`, and ATA `token_program_id` inputs. Do not mix raw or old ImageIDs with release-profile binaries.
+That profile is part of the binary's ImageID. Since LEZ v0.2.5 the ImageID is not the program's address: a program is addressed by the header account it was deployed to, and every PDA derives from that id. Each deploy goes to a fresh header, so after every deploy update every value that depends on the program id before submitting transactions: client/config files, PDA-derived account addresses, AMM `token_program_id` and `twap_oracle_program_id`, and ATA `token_program_id` inputs. Do not mix ids from an old deployment with a new one.
 
 ```bash
 # Build all guest binaries with the shared BuildKit cache
 make build-programs
 
-# Deploy a program binary to the sequencer
-wallet deploy-program target/guest/<program>.bin
+# Deploy a program binary to the sequencer (LEZ v0.2.5: header + segment accounts;
+# see README.md "Deployment")
+wallet program-loader deploy --elf target/guest/<program>.bin --header <header> \
+  --segments <seg-1> ... <seg-N> --payer <funded-account>
 
-# Inspect the ProgramId of a built binary
-spel inspect target/guest/<program>.bin
+# Print the ImageID of a built binary (not its address: that is the header account id)
+spel -- program-id target/guest/<program>.bin
 ```
 
 ## Workspace Structure

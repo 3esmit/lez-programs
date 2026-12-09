@@ -14,15 +14,44 @@ Item {
     property real viewportWidth: width
     property int selectedIndex: 0
     property bool busy: false
+    property bool waitingForWallet: false
+    property bool cancellationRequested: false
 
     readonly property bool connected: root.wallet !== null && root.wallet.isWalletOpen
+    readonly property bool synchronizing: root.wallet !== null
+        && root.wallet.initialSync === true
+        && (root.wallet.syncStatus === "opening" || root.wallet.syncStatus === "syncing")
+    readonly property bool syncFailed: root.wallet !== null
+        && root.wallet.syncStatus === "error"
+    readonly property bool syncProgressKnown: root.wallet !== null
+        && root.wallet.syncProgressKnown === true
+    readonly property string syncProgressText: {
+        if (!root.synchronizing)
+            return ""
+        if (root.syncProgressKnown && root.wallet.syncTargetBlock > 0) {
+            return qsTr("Syncing wallet · %1 / %2 · %3 blocks left")
+                .arg(root.wallet.syncCurrentBlock)
+                .arg(root.wallet.syncTargetBlock)
+                .arg(root.wallet.syncRemainingBlocks)
+        }
+        return qsTr("Synchronizing wallet…")
+    }
     readonly property bool compactLayout: root.compact || root.viewportWidth < 680
     readonly property string selectedAddress: root.accountAt(root.selectedIndex, "address")
     readonly property string selectedName: root.accountAt(root.selectedIndex, "name")
     readonly property string selectedBalance: root.accountAt(root.selectedIndex, "balance")
     readonly property bool selectedIsPublic: root.accountAt(root.selectedIndex, "isPublic") === true
+    // The account paying transaction fees, chosen by the backend (LEZ charges public
+    // transactions). Empty when no public account is funded.
+    readonly property string feePayerId: root.wallet && root.wallet.feePayerId
+                                         ? String(root.wallet.feePayerId).toLowerCase() : ""
+    // Bumped whenever the account rows change, so bindings over them re-evaluate.
+    property int accountsRevision: 0
 
-    implicitWidth: root.connected ? connectedButton.implicitWidth : connectButton.implicitWidth
+    implicitWidth: root.synchronizing
+        ? cancelSyncButton.implicitWidth
+        : root.syncFailed ? syncErrorButton.implicitWidth
+        : root.connected ? connectedButton.implicitWidth : connectButton.implicitWidth
     implicitHeight: 40
 
     Instantiator {
@@ -33,8 +62,47 @@ Item {
             required property string name
             required property string balance
             required property bool isPublic
+            required property bool canPayFees
         }
         onCountChanged: root.clampSelection()
+        onObjectAdded: root.accountsRevision++
+        onObjectRemoved: root.accountsRevision++
+    }
+
+    function feePayerBalance() {
+        for (let i = 0; i < accounts.count; ++i) {
+            const entry = accounts.objectAt(i)
+            if (entry && entry.address.toLowerCase() === root.feePayerId)
+                return entry.balance
+        }
+        return ""
+    }
+
+    function fundedAccountCount() {
+        let count = 0
+        for (let i = 0; i < accounts.count; ++i) {
+            const entry = accounts.objectAt(i)
+            if (entry && entry.canPayFees)
+                ++count
+        }
+        return count
+    }
+
+    function chooseFeePayer(address) {
+        if (!root.wallet || !root.wallet.setFeePayer || root.busy)
+            return
+        try {
+            root.watchResult(root.wallet.setFeePayer(address), function(ok) {
+                if (ok)
+                    walletStack.pop()
+                else
+                    root.showError(qsTr("This account cannot pay fees."))
+            }, function(error) {
+                root.showError(qsTr("Fee payer could not be changed: %1").arg(error))
+            })
+        } catch (error) {
+            root.showError(qsTr("Fee payer could not be changed: %1").arg(error))
+        }
     }
 
     function accountAt(index, field) {
@@ -73,19 +141,42 @@ Item {
         if (!root.wallet || root.busy)
             return
         root.busy = true
+        root.waitingForWallet = true
+        root.cancellationRequested = false
         try {
             root.watchResult(root.wallet.openExisting(), function(ok) {
-                root.busy = false
-                if (!ok)
+                if (!ok) {
+                    root.waitingForWallet = false
+                    root.busy = false
                     root.showError(qsTr("Wallet could not be opened."))
+                } else if (!root.synchronizing) {
+                    root.waitingForWallet = false
+                    root.busy = false
+                }
             }, function(error) {
+                root.waitingForWallet = false
                 root.busy = false
                 root.showError(qsTr("Wallet could not be opened: %1").arg(error))
             })
         } catch (error) {
+            root.waitingForWallet = false
             root.busy = false
             root.showError(qsTr("Wallet could not be opened: %1").arg(error))
         }
+    }
+
+    function retryWalletSync() {
+        if (!root.wallet || root.busy)
+            return
+        if (!root.connected) {
+            root.openWallet()
+            return
+        }
+        root.busy = true
+        root.waitingForWallet = true
+        root.cancellationRequested = false
+        if (root.wallet.refreshAccounts)
+            root.wallet.refreshAccounts()
     }
 
     TextEdit {
@@ -106,9 +197,39 @@ Item {
     Connections {
         target: root.accountModel
         ignoreUnknownSignals: true
-        function onModelReset() { root.clampSelection() }
-        function onRowsInserted() { root.clampSelection() }
-        function onRowsRemoved() { root.clampSelection() }
+        function onModelReset() { root.clampSelection(); root.accountsRevision++ }
+        function onRowsInserted() { root.clampSelection(); root.accountsRevision++ }
+        function onRowsRemoved() { root.clampSelection(); root.accountsRevision++ }
+        function onDataChanged() { root.accountsRevision++ }
+    }
+
+    Connections {
+        target: root.wallet
+        ignoreUnknownSignals: true
+
+        function onSyncStatusChanged() {
+            if (!root.wallet)
+                return
+            if (root.wallet.syncStatus === "ready") {
+                root.waitingForWallet = false
+                root.busy = false
+                root.cancellationRequested = false
+            } else if (root.wallet.syncStatus === "error"
+                       || root.wallet.syncStatus === "closed") {
+                const wasWaiting = root.waitingForWallet
+                root.waitingForWallet = false
+                root.busy = false
+                if (wasWaiting || root.cancellationRequested) {
+                    root.cancellationRequested = false
+                    if (!(createWalletDialog.opened
+                          && createWalletDialog.mnemonic.length > 0)) {
+                        root.showError(root.wallet.syncError
+                            ? qsTr("Wallet synchronization failed: %1").arg(root.wallet.syncError)
+                            : qsTr("Wallet could not be opened."))
+                    }
+                }
+            }
+        }
     }
 
     onConnectedChanged: {
@@ -124,11 +245,98 @@ Item {
     }
 
     Button {
+        id: syncErrorButton
+        objectName: "walletSyncErrorButton"
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        visible: root.syncFailed
+        implicitHeight: 40
+        implicitWidth: root.compactLayout ? 40 : 180
+        text: root.compactLayout ? "!" : qsTr("Retry wallet sync")
+        Accessible.name: qsTr("Retry wallet synchronization")
+        ToolTip.text: root.wallet && root.wallet.syncError
+            ? qsTr("Wallet synchronization failed: %1").arg(root.wallet.syncError)
+            : Accessible.name
+        ToolTip.visible: hovered && root.compactLayout
+
+        background: Rectangle {
+            color: syncErrorButton.pressed ? "#8f3f3f" : "#6b3030"
+            border.color: "#fca5a5"
+            border.width: 1
+            radius: 6
+        }
+
+        contentItem: Label {
+            text: syncErrorButton.text
+            color: "#ffffff"
+            font.bold: true
+            font.pixelSize: 11
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+        }
+
+        onClicked: root.retryWalletSync()
+    }
+
+    Button {
+        id: cancelSyncButton
+        objectName: "walletCancelSyncButton"
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        visible: root.synchronizing
+        implicitHeight: 40
+        implicitWidth: root.compactLayout ? 40 : 220
+        text: root.compactLayout ? "" : root.syncProgressText
+        Accessible.name: qsTr("Cancel wallet synchronization")
+        ToolTip.text: root.syncProgressText
+        ToolTip.visible: hovered && root.compactLayout
+
+        background: Rectangle {
+            color: cancelSyncButton.pressed ? "#d95c1e" : "#f26a21"
+            radius: 6
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 1
+                width: root.syncProgressKnown && root.wallet.syncTargetBlock > 0
+                    ? parent.width * Math.min(1,
+                                              root.wallet.syncCurrentBlock
+                                              / root.wallet.syncTargetBlock)
+                    : 0
+                height: 3
+                radius: 1.5
+                color: "#ffd0a8"
+                visible: root.syncProgressKnown
+            }
+        }
+
+        contentItem: Label {
+            text: cancelSyncButton.text
+            color: "#ffffff"
+            font.bold: true
+            font.pixelSize: 11
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+        }
+
+        onClicked: {
+            root.waitingForWallet = false
+            root.busy = false
+            root.cancellationRequested = true
+            if (root.wallet)
+                root.wallet.cancelSync ? root.wallet.cancelSync() : root.wallet.disconnectWallet()
+        }
+    }
+
+    Button {
         id: connectButton
         objectName: "walletConnectButton"
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        visible: !root.connected
+        visible: !root.connected && !root.synchronizing && !root.syncFailed
         enabled: root.wallet !== null && !root.busy
         implicitHeight: 40
         implicitWidth: root.compactLayout ? 40 : 108
@@ -178,8 +386,8 @@ Item {
         objectName: "walletAccountButton"
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        visible: root.connected
-        enabled: !root.busy
+        visible: root.connected && !root.synchronizing && !root.syncFailed
+        enabled: !root.busy && !root.synchronizing
         implicitHeight: 40
         implicitWidth: root.compactLayout ? 44 : Math.max(140, accountButtonLabel.implicitWidth + 58)
         Accessible.name: qsTr("Wallet account %1").arg(root.selectedAddress)
@@ -282,6 +490,7 @@ Item {
 
         contentItem: StackView {
             id: walletStack
+            objectName: "walletStack"
             width: walletMenu.availableWidth
             height: walletMenu.availableHeight
             implicitWidth: walletMenu.availableWidth
@@ -292,86 +501,239 @@ Item {
         Component {
             id: walletOverview
 
+            // Scrolls when the window is too short for every card.
+            Flickable {
+                id: overview
+                objectName: "walletOverview"
+                implicitHeight: overviewColumn.implicitHeight
+                contentWidth: width
+                contentHeight: overviewColumn.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollIndicator.vertical: ScrollIndicator { }
+
+                ColumnLayout {
+                    id: overviewColumn
+                    width: overview.width
+                    spacing: 12
+
+                    RowLayout {
+                        Layout.fillWidth: true
+
+                        Item { Layout.fillWidth: true }
+
+                        WalletIconButton {
+                            objectName: "walletAccountsButton"
+                            iconSource: Qt.resolvedUrl("icons/account.svg")
+                            accessibleName: qsTr("Accounts")
+                            onClicked: walletStack.push(accountList)
+                        }
+
+                        WalletIconButton {
+                            objectName: "walletDisconnectButton"
+                            iconSource: Qt.resolvedUrl("icons/power.svg")
+                            accessibleName: qsTr("Disconnect")
+                            onClicked: {
+                                walletMenu.close()
+                                if (root.wallet)
+                                    root.wallet.disconnectWallet()
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: accountCard.implicitHeight + 24
+                        color: "#27272a"
+                        radius: 6
+
+                        ColumnLayout {
+                            id: accountCard
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+
+                                Label {
+                                    text: root.selectedName || qsTr("Account")
+                                    color: "#f4f4f5"
+                                    font.bold: true
+                                }
+
+                                Label {
+                                    text: root.selectedIsPublic ? qsTr("Public") : qsTr("Private")
+                                    color: "#a1a1aa"
+                                    font.pixelSize: 11
+                                }
+
+                                Item { Layout.fillWidth: true }
+
+                                Label {
+                                    text: root.selectedBalance || "-"
+                                    color: "#f4f4f5"
+                                    font.bold: true
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: root.selectedAddress
+                                    color: "#a1a1aa"
+                                    font.family: "monospace"
+                                    font.pixelSize: 11
+                                    elide: Text.ElideMiddle
+                                }
+
+                                CopyButton {
+                                    visible: root.selectedAddress.length > 0
+                                    onCopyRequested: root.copyToClipboard(root.selectedAddress)
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        objectName: "walletFeePayerCard"
+                        Layout.fillWidth: true
+                        implicitHeight: feePayerRow.implicitHeight + 24
+                        color: "#27272a"
+                        radius: 6
+
+                        RowLayout {
+                            id: feePayerRow
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+
+                                Label {
+                                    text: qsTr("Fee payer")
+                                    color: "#a1a1aa"
+                                    font.pixelSize: 11
+                                }
+
+                                Label {
+                                    objectName: "walletFeePayerLabel"
+                                    Layout.fillWidth: true
+                                    text: {
+                                        root.accountsRevision
+                                        if (!root.feePayerId)
+                                            return qsTr("No funded public account")
+                                        const balance = root.feePayerBalance()
+                                        return balance
+                                            ? qsTr("%1 · %2").arg(root.shortAddress(root.feePayerId)).arg(balance)
+                                            : root.shortAddress(root.feePayerId)
+                                    }
+                                    color: root.feePayerId ? "#f4f4f5" : "#f59e0b"
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Button {
+                                objectName: "walletChangeFeePayerButton"
+                                text: qsTr("Change")
+                                enabled: !root.busy
+                                onClicked: walletStack.push(feePayerList)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Component {
+            id: feePayerList
+
             ColumnLayout {
                 spacing: 12
 
                 RowLayout {
                     Layout.fillWidth: true
 
-                    Item { Layout.fillWidth: true }
-
                     WalletIconButton {
-                        objectName: "walletAccountsButton"
-                        iconSource: Qt.resolvedUrl("icons/account.svg")
-                        accessibleName: qsTr("Accounts")
-                        onClicked: walletStack.push(accountList)
+                        iconSource: Qt.resolvedUrl("icons/back.svg")
+                        accessibleName: qsTr("Back")
+                        onClicked: walletStack.pop()
                     }
 
-                    WalletIconButton {
-                        objectName: "walletDisconnectButton"
-                        iconSource: Qt.resolvedUrl("icons/power.svg")
-                        accessibleName: qsTr("Disconnect")
-                        onClicked: {
-                            walletMenu.close()
-                            if (root.wallet)
-                                root.wallet.disconnectWallet()
-                        }
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Fee payer")
+                        color: "#f4f4f5"
+                        font.bold: true
                     }
                 }
 
-                Rectangle {
+                ListView {
+                    objectName: "walletFeePayerList"
                     Layout.fillWidth: true
-                    implicitHeight: accountCard.implicitHeight + 24
-                    color: "#27272a"
-                    radius: 6
+                    Layout.fillHeight: true
+                    Layout.minimumHeight: 0
+                    Layout.preferredHeight: Math.min(contentHeight, 260)
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: root.accountModel
+                    ScrollIndicator.vertical: ScrollIndicator { }
 
-                    ColumnLayout {
-                        id: accountCard
-                        anchors.fill: parent
-                        anchors.margins: 12
-                        spacing: 8
+                    // Scrolls with the payers, so short windows keep room for the list.
+                    header: ColumnLayout {
+                        width: ListView.view.width
+                        spacing: 12
 
-                        RowLayout {
+                        Label {
                             Layout.fillWidth: true
-
-                            Label {
-                                text: root.selectedName || qsTr("Account")
-                                color: "#f4f4f5"
-                                font.bold: true
-                            }
-
-                            Label {
-                                text: root.selectedIsPublic ? qsTr("Public") : qsTr("Private")
-                                color: "#a1a1aa"
-                                font.pixelSize: 11
-                            }
-
-                            Item { Layout.fillWidth: true }
-
-                            Label {
-                                text: root.selectedBalance || "-"
-                                color: "#f4f4f5"
-                                font.bold: true
-                            }
+                            text: qsTr("Pays the network fee for every transaction this app submits.")
+                            color: "#a1a1aa"
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
                         }
 
-                        RowLayout {
+                        Label {
+                            objectName: "walletNoFeePayerLabel"
                             Layout.fillWidth: true
-                            spacing: 4
+                            Layout.bottomMargin: 6
+                            visible: { root.accountsRevision; return root.fundedAccountCount() === 0 }
+                            text: qsTr("No public account holds enough to pay transaction fees. Fund one to submit transactions.")
+                            color: "#f59e0b"
+                            wrapMode: Text.WordWrap
+                        }
+                    }
 
-                            Label {
-                                Layout.fillWidth: true
-                                text: root.selectedAddress
-                                color: "#a1a1aa"
-                                font.family: "monospace"
-                                font.pixelSize: 11
-                                elide: Text.ElideMiddle
-                            }
+                    // Private accounts and balances below the fee reserve cannot pay; they collapse to nothing.
+                    delegate: Item {
+                        id: payerRow
+                        required property int index
+                        required property string name
+                        required property string address
+                        required property string balance
+                        required property bool isPublic
+                        required property bool canPayFees
+                        readonly property bool eligible: payerRow.canPayFees
 
-                            CopyButton {
-                                visible: root.selectedAddress.length > 0
-                                onCopyRequested: root.copyToClipboard(root.selectedAddress)
-                            }
+                        width: ListView.view.width
+                        height: payerRow.eligible ? payerDelegate.implicitHeight + 6 : 0
+                        visible: payerRow.eligible
+
+                        AccountDelegate {
+                            id: payerDelegate
+                            width: parent.width
+                            index: payerRow.index
+                            name: payerRow.name
+                            address: payerRow.address
+                            balance: payerRow.balance
+                            isPublic: payerRow.isPublic
+                            highlighted: payerRow.address.toLowerCase() === root.feePayerId
+                            onClicked: root.chooseFeePayer(payerRow.address)
+                            onCopyRequested: function(text) { root.copyToClipboard(text) }
                         }
                     }
                 }
@@ -440,6 +802,12 @@ Item {
         objectName: "createWalletDialog"
         walletHome: root.wallet ? root.wallet.walletHome || "" : ""
         busy: root.busy
+        syncing: root.synchronizing
+        syncProgressKnown: root.syncProgressKnown
+        syncCurrentBlock: root.wallet ? root.wallet.syncCurrentBlock || 0 : 0
+        syncTargetBlock: root.wallet ? root.wallet.syncTargetBlock || 0 : 0
+        syncRemainingBlocks: root.wallet ? root.wallet.syncRemainingBlocks || 0 : 0
+        syncError: root.wallet ? root.wallet.syncError || "" : ""
 
         onCreateRequested: function(password) {
             if (!root.wallet || root.busy)
@@ -463,6 +831,13 @@ Item {
         }
 
         onCopyRequested: function(text) { root.copyToClipboard(text) }
+        onCancelSyncRequested: {
+            root.waitingForWallet = false
+            root.busy = false
+            root.cancellationRequested = true
+            if (root.wallet)
+                root.wallet.cancelSync ? root.wallet.cancelSync() : root.wallet.disconnectWallet()
+        }
     }
 
     CreateAccountDialog {

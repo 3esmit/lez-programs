@@ -1,11 +1,11 @@
 use amm_core::{
-    assert_supported_fee_tier, compute_config_pda, compute_pool_pda_seed,
-    read_vault_fungible_balances, spot_price_q64_64, AmmConfig, PoolDefinition, MINIMUM_LIQUIDITY,
+    compute_pool_pda, compute_pool_pda_seed, read_vault_fungible_balances, spot_price_q64_64,
+    AmmConfig, PoolDefinition, MINIMUM_LIQUIDITY,
 };
 use clock_core::CLOCK_01_PROGRAM_ACCOUNT_ID;
-use nssa_core::{
-    account::{AccountWithMetadata, Data},
-    program::{AccountPostState, ChainedCall, ProgramId},
+use lee_core::{
+    account::{AccountId, AccountWithMetadata, BalanceDiff, Data},
+    program::{AccountStateDiff, ChainedCall},
 };
 use twap_oracle_core::compute_current_tick_account_pda;
 
@@ -16,22 +16,43 @@ pub fn sync_reserves(
     vault_b: AccountWithMetadata,
     current_tick_account: AccountWithMetadata,
     clock: AccountWithMetadata,
-    amm_program_id: ProgramId,
-) -> (Vec<AccountPostState>, Vec<ChainedCall>) {
+    amm_program_id: AccountId,
+) -> (Vec<AccountStateDiff>, Vec<ChainedCall>) {
+    // When the vaults already match the reserves the pool is written back unchanged, so the
+    // runtime would not check its owner; the PDA match alone does not prove the AMM created it,
+    // and it is about to be authorized for the oracle's tick update.
+    assert_eq!(
+        pool.account.program_owner, amm_program_id,
+        "Sync reserves: Pool account must be owned by the AMM Program"
+    );
     let pool_def_data = PoolDefinition::try_from(&pool.account.data)
         .expect("Sync reserves: AMM Program expects a valid Pool Definition Account");
-    assert_supported_fee_tier(pool_def_data.fees);
 
     // The TWAP oracle program ID is taken from the config account. Validating the config PDA is
     // also the Program's initialization gate.
     assert_eq!(
-        config.account_id,
-        compute_config_pda(amm_program_id),
-        "Sync reserves: AMM config Account ID does not match PDA"
+        config.account.program_owner, amm_program_id,
+        "Sync reserves: AMM config account must be owned by the AMM Program"
     );
     let twap_oracle_program_id = AmmConfig::try_from(&config.account.data)
         .expect("Sync reserves: AMM Program must be initialized before use")
         .twap_oracle_program_id;
+
+    // The pool must be derived under THIS config's namespace. config.account_id is the
+    // namespace root, so a pool belonging to another instance — even a valid AMM-owned
+    // pool with the same token pair — derives a different PDA and is rejected here. This
+    // stops a caller from pairing any AMM-owned config with an arbitrary pool (matching
+    // the check new_definition makes when it creates the pool).
+    assert_eq!(
+        pool.account_id,
+        compute_pool_pda(
+            amm_program_id,
+            config.account_id,
+            pool_def_data.definition_token_a_id,
+            pool_def_data.definition_token_b_id,
+        ),
+        "Sync reserves: pool account is not derived under this config's namespace"
+    );
 
     assert!(
         pool_def_data.liquidity_pool_supply >= MINIMUM_LIQUIDITY,
@@ -73,39 +94,36 @@ pub fn sync_reserves(
         reserve_b: vault_b_balance,
         ..pool_def_data
     };
-    let mut pool_post = pool.account.clone();
-    pool_post.data = Data::from(&pool_post_definition);
-
-    // Refresh the pool's TWAP current tick from the synced spot price. The pool is already owned by
-    // this program, so it is passed (in its synced state) as the authorized price source.
+    // Refresh the pool's TWAP current tick from the synced spot price. The oracle reads the
+    // pool in its *synced* state without this program hand-building that state: a chained
+    // call names accounts by id, and the runtime resolves each one from this transaction's
+    // diff first, so the pool write below is what the callee sees. The pool PDA seed is what
+    // authorizes the oracle over it.
     let new_price = spot_price_q64_64(vault_a_balance, vault_b_balance);
-    let pool_price_source = AccountWithMetadata {
-        account: pool_post.clone(),
-        is_authorized: true,
-        account_id: pool.account_id,
-    };
+    let pool_seed = compute_pool_pda_seed(
+        config.account_id,
+        pool_def_data.definition_token_a_id,
+        pool_def_data.definition_token_b_id,
+    );
     let update_tick_call = ChainedCall::new(
         twap_oracle_program_id,
         vec![
-            current_tick_account.clone(),
-            pool_price_source,
-            clock.clone(),
+            current_tick_account.account_id,
+            pool.account_id,
+            clock.account_id,
         ],
         &twap_oracle_core::Instruction::UpdateCurrentTick { price: new_price },
     )
-    .with_pda_seeds(vec![compute_pool_pda_seed(
-        pool_def_data.definition_token_a_id,
-        pool_def_data.definition_token_b_id,
-    )]);
+    .with_pda_seeds(vec![pool_seed]);
 
     (
         vec![
-            AccountPostState::new(config.account.clone()),
-            AccountPostState::new(pool_post),
-            AccountPostState::new(vault_a.account.clone()),
-            AccountPostState::new(vault_b.account.clone()),
-            AccountPostState::new(current_tick_account.account.clone()),
-            AccountPostState::new(clock.account.clone()),
+            AccountStateDiff::unchanged(config),
+            AccountStateDiff::new(pool, BalanceDiff::Add(0), Data::from(&pool_post_definition)),
+            AccountStateDiff::unchanged(vault_a),
+            AccountStateDiff::unchanged(vault_b),
+            AccountStateDiff::unchanged(current_tick_account),
+            AccountStateDiff::unchanged(clock),
         ],
         vec![update_tick_call],
     )

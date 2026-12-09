@@ -2,28 +2,33 @@
   description = "Logos AMM core module — headless AMM business logic (pool resolution + swaps)";
 
   inputs = {
-    logos-module-builder.url = "github:logos-co/logos-module-builder";
+    logos-module-builder.url = "github:logos-co/logos-module-builder/0.3.3";
 
     # Core wallet module dependency. The input name must match the
     # metadata.json `dependencies` entry so the builder resolves it as a module
-    # dependency. Same fork the repo-root flake pins (the QtRO byte-string
-    # `instruction` fix for send_generic_public_transaction).
-    logos_execution_zone.url = "github:gravityblast/logos-execution-zone-module?ref=fix/generic-tx-instruction-bstr";
+    # dependency. Same rev the repo-root flake and the apps/amm flake pin:
+    # lez_core 0.4.2 (v0.2.5-rc2 wallet-ffi). See the root flake.nix for the
+    # full rationale.
+    lez_core.url = "github:logos-blockchain/logos-execution-zone-module?rev=825d2a41262b9882aa0f9ca837cb03635f7980c2";
+    # LEZ v0.2.5-rc2 plus the risc0 zkr download-URL fix; see the root flake.nix.
+    lez_core.inputs.logos-execution-zone.url = "github:logos-blockchain/logos-execution-zone?rev=6477ce33c311f82b962daae1583fb647b9894b39";
+
+    # The repo-root flake supplies the amm_ffi crate. amm_ffi is a Cargo
+    # workspace member (it path-depends on amm_core / token_core /
+    # twap_oracle_core under programs/*), so it can only be built with the whole
+    # workspace as source — which the root flake does via `self`. Reference the
+    # root flake here and pull amm_ffi from it, so this module builds standalone
+    # (module_path=modules/amm) under the release CI's `nix build .#lgx-portable`.
+    lez_programs.url = "path:../..";
   };
 
-  # NOTE: like apps/amm, this flake is NOT built standalone. The amm_ffi
-  # crate this module links (the Rust JSON-FFI brain) lives in the repo-root
-  # flake, and referencing it from here would require a hardcoded `git+file://`
-  # path or a `path:../..` input — the latter fails flake evaluation because this
-  # dir is copied into the Nix store as its own flake root, so `../..` can't
-  # escape it. Instead, the repo-root flake.nix builds this module directly
-  # (src = ./modules/amm) and resolves amm_ffi via `self`. Build it from
-  # the repo root:
-  #   nix build .#amm-module
-  outputs = inputs@{ logos-module-builder, ... }:
+  outputs = inputs@{ logos-module-builder, lez_programs, ... }:
     logos-module-builder.lib.mkLogosModule {
       src = ./.;
       configFile = ./metadata.json;
       flakeInputs = inputs;
+      externalLibInputs = {
+        amm_ffi = { input = lez_programs; packages.default = "amm_ffi"; };
+      };
     };
 }

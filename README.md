@@ -1,6 +1,6 @@
 # lez-programs
 
-Essential programs for the **Logos Execution Zone (LEZ)** — a zkVM-based execution environment built on [RISC Zero](https://risczero.com/). Programs run inside the RISC Zero zkVM (`riscv32im-risc0-zkvm-elf` target) and interact with the LEZ runtime via the `nssa_core` library.
+Essential programs for the **Logos Execution Zone (LEZ)** — a zkVM-based execution environment built on [RISC Zero](https://risczero.com/). Programs run inside the RISC Zero zkVM (`riscv32im-risc0-zkvm-elf` target) and interact with the LEZ runtime via the `lee_core` library.
 
 ## Programs
 
@@ -11,6 +11,7 @@ Essential programs for the **Logos Execution Zone (LEZ)** — a zkVM-based execu
 | **ata** | Associated Token Account program — derives and initializes deterministic token holding accounts for a given owner and token definition |
 | **stablecoin** | Collateral-backed position program — open collateral positions as a foundation for stablecoin debt issuance |
 | **twap_oracle** | TWAP oracle — provides canonical on-chain price accounts consumed by other programs (e.g. stablecoin) |
+| **token-mint-authority** | Testnet faucet mint authority — holds the mint authority for faucet token definitions and lets any account self-mint a fixed amount, rate-limited to once per day per account and token, via a chained call to the token program |
 
 ## Apps
 
@@ -43,16 +44,18 @@ nix run .#amm-ui
 nix flake update
 ```
 
-To use the Swap view, also set `AMM_PROGRAM_BIN` (your deployed `amm.bin`) and
-`TOKENS_CONFIG` (your token list) — use absolute paths, from the repo root:
+To use the Swap view, also set `AMM_PROGRAM_ID` (the deployed AMM program's
+address), `AMM_CONFIG_ID` (its config account) and `TOKENS_CONFIG` (your token
+list) — use absolute paths, from the repo root:
 
 ```bash
-AMM_PROGRAM_BIN=$(pwd)/programs/amm/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/amm.bin \
+AMM_PROGRAM_ID=<deployed-amm-program-id> \
+AMM_CONFIG_ID=<amm-config-id> \
 TOKENS_CONFIG=$(pwd)/apps/amm/amm-tokens.json \
 nix run .#amm-ui
 ```
 
-See `apps/amm/README.md` for full details on both variables.
+See `apps/amm/README.md` for full details on these variables.
 
 ## Prerequisites
 
@@ -76,7 +79,7 @@ make clippy
 make fmt
 
 # Run unit tests for all programs (no zkVM, no ZK proof generation)
-RISC0_DEV_MODE=1 cargo test -p token_program -p amm_program -p ata_program -p stablecoin_program -p twap_oracle_program
+RISC0_DEV_MODE=1 cargo test -p token_program -p amm_program -p ata_program -p stablecoin_program -p twap_oracle_program -p token_mint_authority_program
 
 # Run integration tests (dev mode skips ZK proof generation)
 RISC0_DEV_MODE=1 cargo test -p integration_tests
@@ -85,17 +88,19 @@ RISC0_DEV_MODE=1 cargo test -p integration_tests
 make test
 ```
 
-Integration tests live in `programs/integration_tests/tests/` and cover `token`, `amm`, and `ata` programs end-to-end through the zkVM using `RISC0_DEV_MODE=1` to skip proof generation. Each test file corresponds to a program:
+Integration tests live in `programs/integration_tests/tests/` and cover `token`, `amm`, `ata`, `stablecoin`, and `token-mint-authority` programs end-to-end through the zkVM using `RISC0_DEV_MODE=1` to skip proof generation. Each test file corresponds to a program:
 
 - `programs/integration_tests/tests/token.rs`
 - `programs/integration_tests/tests/amm.rs`
 - `programs/integration_tests/tests/ata.rs`
+- `programs/integration_tests/tests/stablecoin.rs`
+- `programs/integration_tests/tests/token_mint_authority.rs`
 
-`stablecoin` and `twap_oracle` are tested via their own unit tests (`cargo test -p stablecoin_program -p twap_oracle_program`).
+`twap_oracle` is tested via its own unit tests (`cargo test -p twap_oracle_program`).
 
 ## Compile Guest Binaries
 
-The guest binaries are compiled to the `riscv32im-risc0-zkvm-elf` target. This requires the RISC Zero toolchain.
+The guest binaries are compiled to the `riscv32im-risc0-zkvm-elf` target. The build runs the RISC Zero toolchain in Docker.
 
 ```bash
 make build-programs
@@ -109,57 +114,54 @@ target/guest/<PROGRAM>.bin
 
 ## Published Program Artifacts
 
-Version tags publish source-owned program artifacts from the
-[GitHub Releases](https://github.com/3esmit/lez-programs/releases) page. Each
-release contains:
+Version tags publish a deployable RISC Zero binary and matching IDL for each
+program, portable Logos modules, and standalone applications. Download the
+assets from [GitHub Releases](https://github.com/3esmit/lez-programs/releases).
+See the [release guide](release/README.md) for the package contents and host platforms.
 
-- one deployable `.bin` and matching `-idl.json` file for each program;
-- a portable archive containing the same files;
-- the MIT `LICENSE` covering the distributed files;
-- `release-manifest.json`, which binds file digests to the source commit and
-  runtime target;
-- `SHA256SUMS`, which covers every direct-download file, manifest, and archive.
-
-These `.bin` files target the RISC Zero guest runtime. They are not host
-executables, so the same released bytes are used by deployment tools on Linux
-and macOS.
-
-Verify downloaded assets before deployment:
-
-```bash
-sha256sum --check SHA256SUMS
-```
-
-On macOS:
-
-```bash
-shasum -a 256 --check SHA256SUMS
-```
-
-Deploy the exact downloaded binary, then register its matching IDL and derived
-Program ID in clients such as Logos Inspector. Do not combine a binary from one
-release with an IDL from another release. Rebuilding a program may change its
-Program ID, so deployment records and PDA inputs must continue to use the ID
-derived from the binary that was actually deployed.
+The release manifest records the source commit and file digests. After downloading
+the release assets, verify them with `sha256sum --check SHA256SUMS` on Linux or
+`shasum -a 256 --check SHA256SUMS` on macOS. Deploy the verified binary using
+the steps below and use its matching IDL with the deployed header account address.
 
 ## Deployment
 
-```bash
-# Deploy a program binary to the sequencer
-wallet deploy-program <path-to-binary>
+Since LEZ v0.2.5 a program is deployed through the `program_loader`: its binary is
+uploaded as a chain of write-once segment accounts (one per 96 KiB chunk), and a header
+account points at that chain. The wallet never generates these accounts itself, so create
+them first. The header account's id is the program's address from then on.
 
-# Example
-wallet deploy-program target/guest/token.bin
-wallet deploy-program target/guest/amm.bin
-wallet deploy-program target/guest/ata.bin
-wallet deploy-program target/guest/stablecoin.bin
-wallet deploy-program target/guest/twap_oracle.bin
+```bash
+BIN=target/guest/token.bin
+N=$(( ($(wc -c < "$BIN") + 98303) / 98304 ))   # 96 KiB segments; the count must match exactly
+
+# One header account and N segment accounts, all fresh
+wallet account new public --label token-header
+for i in $(seq 1 "$N"); do wallet account new public --label "token-seg-$i"; done
+
+# Header and segments start empty, so a separate funded public account pays the fees.
+# Accounts are labels or `Public/<base58-id>`; a bare id is mistaken for a label.
+wallet program-loader deploy \
+  --elf "$BIN" \
+  --header token-header \
+  --segments $(for i in $(seq 1 "$N"); do printf 'token-seg-%s ' "$i"; done) \
+  --payer <funded-account> \
+  --immutable   # optional: the program self-declares as immutable (not enforced)
+
+# The program's address
+wallet account id --account-id token-header
 ```
 
-To inspect the `ProgramId` of a built binary:
+Repeat with each program's binary and its own labels (`amm`, `ata`, `stablecoin`,
+`twap_oracle`, `token_mint_authority`). Segments are write-once: if a deploy fails
+partway, use fresh segment accounts for the next attempt.
+`apps/amm/tests/testnet/setup-amm-testnet.sh` scripts this flow for several programs.
+
+To print the ImageID of a built binary (it identifies the code, but is not the program's
+address):
 
 ```bash
-spel inspect <path-to-binary>
+spel -- program-id <path-to-binary>
 ```
 
 ## Interacting with Programs via `spel`
@@ -182,18 +184,31 @@ spel generate-idl programs/amm/methods/guest/src/bin/amm.rs > artifacts/amm-idl.
 spel generate-idl programs/ata/methods/guest/src/bin/ata.rs > artifacts/ata-idl.json
 spel generate-idl programs/stablecoin/methods/guest/src/bin/stablecoin.rs > artifacts/stablecoin-idl.json
 spel generate-idl programs/twap_oracle/methods/guest/src/bin/twap_oracle.rs > artifacts/twap_oracle-idl.json
+spel generate-idl programs/token_mint_authority/methods/guest/src/bin/token_mint_authority.rs > artifacts/token_mint_authority-idl.json
 ```
 
 Generated IDL files are committed under `artifacts/`. CI will fail if a program's IDL is missing or out of date.
 
 ### Invoke Instructions
 
-Use `spel --idl <IDL> <INSTRUCTION> [ARGS...]` to call a deployed program instruction:
+Use `spel --idl <IDL> --program <PROGRAM_ID> --fee-payer <FEE_PAYER> -- <INSTRUCTION> [ARGS...]`
+to call a deployed program instruction:
 
 ```bash
-spel --idl artifacts/token-idl.json <instruction> [args...]
-spel --idl artifacts/amm-idl.json <instruction> [args...]
-spel --idl artifacts/ata-idl.json <instruction> [args...]
-spel --idl artifacts/stablecoin-idl.json <instruction> [args...]
-spel --idl artifacts/twap_oracle-idl.json <instruction> [args...]
+spel --idl artifacts/token-idl.json --program <TOKEN_PROGRAM_ID> --fee-payer <FEE_PAYER> -- <instruction> [args...]
+spel --idl artifacts/amm-idl.json --program <AMM_PROGRAM_ID> --fee-payer <FEE_PAYER> -- <instruction> [args...]
+spel --idl artifacts/ata-idl.json --program <ATA_PROGRAM_ID> --fee-payer <FEE_PAYER> -- <instruction> [args...]
+spel --idl artifacts/stablecoin-idl.json --program <STABLECOIN_PROGRAM_ID> --fee-payer <FEE_PAYER> -- <instruction> [args...]
+spel --idl artifacts/twap_oracle-idl.json --program <TWAP_PROGRAM_ID> --fee-payer <FEE_PAYER> -- <instruction> [args...]
+spel --idl artifacts/token_mint_authority-idl.json --program <FAUCET_PROGRAM_ID> --fee-payer <FEE_PAYER> -- <instruction> [args...]
 ```
+
+- `--program` is the program's header account id (see [Deployment](#deployment)); spel
+  rejects a binary path.
+- `--fee-payer` is a funded account your wallet holds. Without it the first signer pays,
+  which fails when the signers are fresh accounts, and instructions with no signers are
+  refused.
+- spel reports `Transaction confirmed` even when the program rejected the instruction, so
+  check the result with `spel --idl <IDL> inspect <ACCOUNT_ID> --type <TYPE>`.
+
+See [docs/testnet-runbook.md](docs/testnet-runbook.md) for complete, ordered examples.

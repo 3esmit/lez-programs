@@ -24,7 +24,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
-PROGRAMS = ("amm", "ata", "stablecoin", "token", "twap_oracle")
+PROGRAMS = ("amm", "ata", "stablecoin", "token", "token_mint_authority", "twap_oracle")
+EXPECTED_DIRECT_ASSET_COUNT = 26
 SYSTEMS = {
     "x86_64-linux": {"variant": "linux-amd64", "runner": "ubuntu-latest"},
     "aarch64-darwin": {"variant": "darwin-arm64", "runner": "macos-15"},
@@ -148,8 +149,8 @@ def load_matrix(path: Path) -> list[dict[str, Any]]:
         for entry in components
         if not entry["direct"]
     )
-    if direct_count != 24:
-        fail(f"component matrix direct asset count is {direct_count}, expected 24")
+    if direct_count != EXPECTED_DIRECT_ASSET_COUNT:
+        fail(f"component matrix direct asset count is {direct_count}, expected {EXPECTED_DIRECT_ASSET_COUNT}")
     if internal_count != 8:
         fail(f"component matrix internal asset count is {internal_count}, expected 8")
     return components
@@ -459,8 +460,8 @@ def package_readme(product: str, standalone: bool = False) -> str:
                 "AMM standalone release package\n"
                 "\n"
                 "Run bin/amm-ui. The app is network-neutral. Configure the exact "
-                "deployed program with AMM_PROGRAM_BIN and provide your own token "
-                "list with TOKENS_CONFIG; the checked-in examples contain placeholders only.\n"
+                "deployed program and config through the registry or set AMM_PROGRAM_ID, "
+                "AMM_CONFIG_ID and TOKENS_CONFIG for local use. The examples contain placeholders.\n"
                 "\n"
                 "reference/programs/amm.bin and reference/idl/amm-idl.json are "
                 "reference/tooling files. They are not selected automatically for a network. "
@@ -470,8 +471,8 @@ def package_readme(product: str, standalone: bool = False) -> str:
             "Token standalone release package\n"
             "\n"
             "Run bin/token-ui. The app is network-neutral. Configure TOKEN_PROGRAM_ID "
-            "or TOKEN_PROGRAM_BIN explicitly; if both are set, they must identify the "
-            "same program.\n"
+            "with the deployed header account address. Optional TOKEN_PROGRAM_BIN must "
+            "match the deployed bytecode.\n"
             "\n"
             "reference/programs/token.bin and reference/idl/token-idl.json are "
             "reference/tooling files. They are not selected automatically for a network. "
@@ -873,7 +874,7 @@ def assemble_release(args: argparse.Namespace) -> None:
                 "component_manifest_sha256": component_manifest_sha256,
                 "format": "deterministic-tar-gz-v1",
             },
-            "expected_direct_asset_count": 24,
+            "expected_direct_asset_count": EXPECTED_DIRECT_ASSET_COUNT,
         }
         write_json(args.output_dir / "release-manifest.json", manifest)
         checksum_targets = sorted(
@@ -915,8 +916,8 @@ def verify_release(args: argparse.Namespace) -> None:
         fail("release manifest identity does not match the requested release")
     if manifest.get("source_commit") != args.source_commit or manifest.get("source_repository") != args.repository:
         fail("release manifest source identity does not match the requested source")
-    if manifest.get("expected_direct_asset_count") != 24:
-        fail("release manifest expected_direct_asset_count is not 24")
+    if manifest.get("expected_direct_asset_count") != EXPECTED_DIRECT_ASSET_COUNT:
+        fail(f"release manifest expected_direct_asset_count is not {EXPECTED_DIRECT_ASSET_COUNT}")
     checksums = parse_checksums(assets_dir / "SHA256SUMS")
     expected_checksums = expected - {"SHA256SUMS"}
     if set(checksums) != expected_checksums:

@@ -1,20 +1,22 @@
 #include "amm_module_impl.h"
+#include "amm_fee_payer.h"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
-#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 // Generated at build time by logos-cpp-generator. Defines `LogosModules` with
 // one std-typed accessor per metadata.json dependency — here
-// `logos_execution_zone`. Included only in the .cpp so the impl header the
+// `lez_core`. Included only in the .cpp so the impl header the
 // generator parses stays free of Qt and codegen types.
 #include "logos_sdk.h"
 
@@ -37,11 +39,22 @@ bool ammDebug() {
         if (ammDebug()) std::cerr << "[amm-debug] " << msg << std::endl;  \
     } while (0)
 
-// Absolute path to the deployed AMM program's compiled binary (amm.bin). The
-// module can't derive this itself: the wallet module's bundled AMM program may
-// differ from whatever is deployed on the target sequencer, and the bytes are
-// what determine the program id (and every PDA derived from it).
+// Path to an AMM binary (amm.bin). Until LEZ v0.2.5 the module derived the program id
+// from it; since then a binary yields only an ImageID, not the program's address (see
+// AMM_PROGRAM_ID_ENV). It is read only to warn a caller who still sets it.
 constexpr char AMM_PROGRAM_BIN_ENV[] = "AMM_PROGRAM_BIN";
+
+
+// Account id (base58 or hex) of the active instance's config PDA, for local /
+// headless use when no registry (setConfigId) supplies one.
+constexpr char AMM_CONFIG_ID_ENV[] = "AMM_CONFIG_ID";
+
+// Account id (base58 or hex) of the DEPLOYED AMM program -- its `program_loader`
+// header account. Since LEZ v0.2.5 that account id *is* the program's address and is
+// chosen at deploy time, so it cannot be derived from the binary: AMM_PROGRAM_BIN
+// yields the ImageID, which is no longer an address. Use this for local / headless
+// use when no registry (setAmmProgramId) supplies one.
+constexpr char AMM_PROGRAM_ID_ENV[] = "AMM_PROGRAM_ID";
 
 int hexVal(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -66,22 +79,19 @@ bool isHexEven(const std::string& s) {
     return true;
 }
 
-std::string toHex(const uint8_t* p, size_t n) {
-    static const char* const kDigits = "0123456789abcdef";
-    std::string s;
-    s.reserve(n * 2);
-    for (size_t i = 0; i < n; ++i) {
-        s.push_back(kDigits[p[i] >> 4]);
-        s.push_back(kDigits[p[i] & 0x0f]);
-    }
-    return s;
-}
-
 // Exception-safe field accessor over a json object: returns "" when the key is
 // missing or not a string (nlohmann's value()/get() throw on a type mismatch).
 std::string jStr(const json& obj, const char* key) {
     const auto it = obj.find(key);
     return (it != obj.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
+
+// The guest's #[account(init)] requires every field of Account::default().
+bool isDefaultAccount(const json& account) {
+    return jStr(account, "program_owner") == std::string(64, '0')
+        && jStr(account, "balance") == std::string(32, '0')
+        && jStr(account, "nonce") == std::string(32, '0')
+        && jStr(account, "data").empty();
 }
 
 // Coerce a swap amount arg — arriving as EITHER a JSON number (bare `1000` on
@@ -155,16 +165,17 @@ std::vector<bool> jsonBoolVec(const json& arr) {
     return out;
 }
 
-std::vector<uint8_t> jsonWordsToLeBytes(const json& arr) {
+// A plan's `instruction` is the borsh encoding of the program's Instruction, one
+// JSON number per byte. Returns {} on a non-array or any element outside 0..=255.
+std::vector<uint8_t> jsonInstructionBytes(const json& arr) {
     std::vector<uint8_t> out;
     if (!arr.is_array()) return out;
-    out.reserve(arr.size() * sizeof(uint32_t));
+    out.reserve(arr.size());
     for (const auto& v : arr) {
-        const uint32_t word = v.is_number() ? static_cast<uint32_t>(v.get<uint64_t>()) : 0;
-        out.push_back(static_cast<uint8_t>(word & 0xff));
-        out.push_back(static_cast<uint8_t>((word >> 8) & 0xff));
-        out.push_back(static_cast<uint8_t>((word >> 16) & 0xff));
-        out.push_back(static_cast<uint8_t>((word >> 24) & 0xff));
+        if (!v.is_number_unsigned() && !v.is_number_integer()) return {};
+        const int64_t byte = v.get<int64_t>();
+        if (byte < 0 || byte > 0xff) return {};
+        out.push_back(static_cast<uint8_t>(byte));
     }
     return out;
 }
@@ -236,27 +247,46 @@ json publicError(const std::string& code,
 
 }  // namespace
 
-std::vector<uint8_t> AmmModuleImpl::loadAmmElf() {
-    const char* path = std::getenv(AMM_PROGRAM_BIN_ENV);
-    if (path == nullptr || *path == '\0') return {};
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return {};
-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(file)),
-                                std::istreambuf_iterator<char>());
+std::string AmmModuleImpl::ammProgramId() {
+    // An app-selected program id (setAmmProgramId, i.e. the registry) takes
+    // precedence; AMM_PROGRAM_ID is the fallback for local / headless use.
+    if (!m_activeProgramId.empty()) return m_activeProgramId;
+
+    const char* env_id = std::getenv(AMM_PROGRAM_ID_ENV);
+    if (env_id != nullptr && *env_id != '\0') {
+        const std::string normalized = normalizeAccountId(env_id);
+        if (normalized.empty()) {
+            AMM_TRACE("ammProgramId: " << AMM_PROGRAM_ID_ENV << " is not a valid account id");
+            return {};
+        }
+        return normalized;
+    }
+
+    // Deliberately NOT falling back to the binary. Until LEZ v0.2.5 a program was
+    // addressed by its ImageID, so deriving it from AMM_PROGRAM_BIN worked. v0.2.5
+    // addresses programs by the account their `program_loader` header was deployed to,
+    // chosen at deploy time and not recoverable from the ELF. Deriving an ImageID here
+    // would hand every caller a well-formed id that simply is not where the program
+    // lives -- every PDA off it misses, and the config read fails as though the AMM
+    // were never initialized. Fail loudly instead.
+    const char* bin_path = std::getenv(AMM_PROGRAM_BIN_ENV);
+    if (bin_path != nullptr && *bin_path != '\0') {
+        AMM_TRACE("ammProgramId: " << AMM_PROGRAM_BIN_ENV << " is set but cannot supply a program "
+                  "address since LEZ v0.2.5 (it yields an ImageID). Set "
+                  << AMM_PROGRAM_ID_ENV << " to the deployed header account id, or use a registry.");
+    }
+    return {};
 }
 
-std::string AmmModuleImpl::ammProgramId() {
-    const std::vector<uint8_t> elf = loadAmmElf();
-    if (elf.empty()) return {};
-    // Hand the deployed binary to the amm_ffi program_id op, which decodes it
-    // and computes the Image ID — 64-char lowercase hex, little-endian per u32
-    // word (matches `spel program-id` and the on-chain *_program_id fields).
-    const FfiResult r = call(amm_program_id, json{{"elf", toHex(elf.data(), elf.size())}});
-    if (!r.ok) {
-        AMM_TRACE("ammProgramId: amm_program_id op failed");
-        return {};
-    }
-    return jStr(r.value, "programId");
+LogosMap AmmModuleImpl::setAmmProgramId(const LogosMap& request) {
+    const std::string raw = jStr(request, "ammProgramId");
+    const std::string normalized = normalizeAccountId(raw);
+    if (!raw.empty() && normalized.empty())
+        return LogosMap{{"status", "error"}, {"error", "invalid_account_id"}};
+
+    // Adopt the caller's chosen id (normalized to hex; empty reverts to AMM_PROGRAM_ID).
+    m_activeProgramId = normalized;
+    return LogosMap{{"status", "ok"}, {"error", ""}};
 }
 
 std::string AmmModuleImpl::normalizeAccountId(const std::string& id) {
@@ -273,10 +303,17 @@ std::string AmmModuleImpl::normalizeAccountId(const std::string& id) {
     }
 
     // Try base58 -> hex via the wallet module ("" on failure).
-    std::string hex = modules().logos_execution_zone.account_id_from_base58(t);
+    std::string hex = modules().lez_core.account_id_from_base58(t);
     std::transform(hex.begin(), hex.end(), hex.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return hex;
+}
+
+// See the class comment: the payer is explicit, and the rule lives in amm_fee_payer.
+std::string AmmModuleImpl::feePayerFor(const std::string& fee_payer_id,
+                                       const std::vector<std::string>& accounts,
+                                       const std::vector<bool>& signers) {
+    return amm_module::detail::resolveFeePayer(normalizeAccountId(fee_payer_id), accounts, signers);
 }
 
 nlohmann::json AmmModuleImpl::readPublicAccount(const std::string& account_id) {
@@ -286,7 +323,7 @@ nlohmann::json AmmModuleImpl::readPublicAccount(const std::string& account_id) {
     json result = {{"id", account_id}, {"status", "read_failed"}};
 
     const std::string account_json =
-        modules().logos_execution_zone.get_account_public(account_id);
+        modules().lez_core.get_account_public(account_id);
     const auto obj = json::parse(account_json, nullptr, /*allow_exceptions=*/false);
     if (!obj.is_object()) return result;
 
@@ -309,13 +346,35 @@ nlohmann::json AmmModuleImpl::readPublicAccount(const std::string& account_id) {
     return result;
 }
 
+nlohmann::json AmmModuleImpl::readPoolAccount(const std::string& account_id,
+                                               const std::string& amm_program_id) {
+    json pool = readPublicAccount(account_id);
+    if (jStr(pool, "status") != "ok") return pool;
+
+    std::string owner = jStr(pool.at("account"), "program_owner");
+    std::transform(owner.begin(), owner.end(), owner.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (owner != amm_program_id) {
+        pool["status"] = isDefaultAccount(pool.at("account")) ? "uninitialized" : "foreign_owner";
+        pool.erase("account");
+    }
+    return pool;
+}
+
+std::string AmmModuleImpl::poolAccountError(const nlohmann::json& pool) {
+    const std::string status = jStr(pool, "status");
+    if (status == "read_failed") return "pool_read_failed";
+    if (status == "foreign_owner") return "pool_address_occupied";
+    return {};
+}
+
 nlohmann::json AmmModuleImpl::walletAccountReads(bool wallet_open) {
     if (!wallet_open)
         return json::array();  // nothing to read while closed
 
     // Normalize the wallet module's [any] return (a vector or a json array)
     // through json so we can iterate/type-check it uniformly.
-    json accounts = modules().logos_execution_zone.list_accounts();
+    json accounts = modules().lez_core.list_accounts();
     if (!accounts.is_array())
         return json::array();
 
@@ -331,11 +390,34 @@ nlohmann::json AmmModuleImpl::walletAccountReads(bool wallet_open) {
     return out;
 }
 
-nlohmann::json AmmModuleImpl::readConfig(const std::string& amm_program_id) {
-    const FfiResult configResult =
-        call(amm_config_id, json{{"ammProgramId", amm_program_id}});
-    if (!configResult.ok) return json();  // null: config_id op failed
-    return readPublicAccount(jStr(configResult.value, "configId"));
+std::string AmmModuleImpl::ammConfigId() {
+    // An app-selected id (setConfigId) takes precedence; AMM_CONFIG_ID is the
+    // fallback for local / headless use.
+    if (!m_activeConfigId.empty()) return m_activeConfigId;
+
+    const char* env = std::getenv(AMM_CONFIG_ID_ENV);
+    if (env == nullptr || *env == '\0') return {};
+    return normalizeAccountId(env);
+}
+
+nlohmann::json AmmModuleImpl::readConfig() {
+    // The active instance is identified by its config PDA's account id, resolved
+    // from the app's registry (or AMM_CONFIG_ID). We just read that account —
+    // owner/nonce derivation lives in the deploy tooling that emits the registry.
+    const std::string config_id = ammConfigId();
+    if (config_id.empty()) return json();  // null: no config id configured
+    return readPublicAccount(config_id);
+}
+
+LogosMap AmmModuleImpl::setConfigId(const LogosMap& request) {
+    const std::string raw = jStr(request, "configId");
+    const std::string normalized = normalizeAccountId(raw);
+    if (!raw.empty() && normalized.empty())
+        return LogosMap{{"status", "error"}, {"error", "invalid_account_id"}};
+
+    // Adopt the caller's chosen config id (normalized to hex; empty reverts to env).
+    m_activeConfigId = normalized;
+    return LogosMap{{"status", "ok"}, {"error", ""}};
 }
 
 LogosMap AmmModuleImpl::resolvePoolAccount(const std::string& def_a_hex,
@@ -351,12 +433,23 @@ LogosMap AmmModuleImpl::resolvePoolAccount(const std::string& def_a_hex,
 
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty())
-        // no program id from AMM_PROGRAM_BIN (unset/unreadable/bad).
+        // No program address: no registry id adopted and AMM_PROGRAM_ID unset/invalid.
+        // Kept as `no_program_bin` because the QML surfaces already switch on that code.
         return failed("no_program_bin");
 
-    const json config = readConfig(amm_program_id);
+    const json config = readConfig();
     if (config.is_null())
-        return failed("bad_config");  // amm_config_id op failed (malformed program id)
+        return failed("bad_config");  // no config id configured (setConfigId / AMM_CONFIG_ID unset)
+    // A config id is set but the account could not be READ -- an unopened/empty wallet,
+    // or a sequencer that does not know the account. Distinguished from an
+    // uninitialized-but-readable config below (config_unavailable), because reporting a
+    // dead read as `amm_not_initialized` sends you looking on chain for state that is
+    // actually there.
+    if (jStr(config, "status") != "ok") {
+        AMM_TRACE("resolvePoolAccount: config account read failed for " << ammConfigId()
+                  << " (wallet open? sequencer reachable?)");
+        return failed("config_read_failed");
+    }
 
     // The liquidity view passes base58 ids; the swap card passes hex. Normalize both to hex
     // (idempotent for hex) so the FFI id derivation works either way.
@@ -380,8 +473,13 @@ LogosMap AmmModuleImpl::resolvePoolAccount(const std::string& def_a_hex,
         return failed(code.empty() ? "bad_config" : code);
     }
 
-    const json pool = readPublicAccount(jStr(pairResult.value, "poolId"));
-    const FfiResult resolveResult = call(amm_resolve_pool, json{{"pool", pool}});
+    const json pool = readPoolAccount(jStr(pairResult.value, "poolId"), amm_program_id);
+    // Neither a failed read nor a foreign occupant establishes that the pool PDA is vacant.
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return failed(pool_error);
+    // The fee shown for the pool is the instance-wide AmmConfig::swap_fee_bps, so resolve_pool
+    // needs the config account to read it (it is no longer a pool field).
+    const FfiResult resolveResult = call(amm_resolve_pool, json{{"pool", pool}, {"config", config}});
     if (!resolveResult.ok)
         return failed("bad_config");  // amm_resolve_pool op failed
     // resolve_pool returns status:"error"/no_pool for a missing pool (pass through) or
@@ -403,7 +501,7 @@ LogosMap AmmModuleImpl::configAccount() {
     if (amm_program_id.empty())
         return LogosMap{{"status", "error"}, {"error", "config_missing"}};
 
-    const json config = readConfig(amm_program_id);
+    const json config = readConfig();
     if (config.is_null())
         return LogosMap{{"status", "error"}, {"error", "backend_error"}};
 
@@ -427,7 +525,7 @@ LogosMap AmmModuleImpl::transferOwnership(const LogosMap& request) {
         return error("config_missing");
 
     // The plan needs the config account to decode the CURRENT admin (the sole signer).
-    const json config = readConfig(amm_program_id);
+    const json config = readConfig();
     if (config.is_null())
         return error("config_missing");
 
@@ -446,15 +544,76 @@ LogosMap AmmModuleImpl::transferOwnership(const LogosMap& request) {
 
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
-    const std::vector<uint8_t> instruction = jsonWordsToLeBytes(plan.value("instruction", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
 
     AMM_TRACE("transferOwnership: SUBMIT programId=" << program_id
               << " accounts=" << accounts.size());
 
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(jStr(request, "feePayerId"), accounts, signers);
+    if (fee_payer.empty())
+        return error("invalid_fee_payer");
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("transferOwnership: tx reply=" << reply);
+
+    const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
+    if (!obj.is_object() || !obj.value("success", false))
+        return error("wallet_submission_failed");
+
+    return LogosMap{{"status", "ok"}, {"error", ""}, {"transactionId", jStr(obj, "tx_hash")}};
+}
+
+LogosMap AmmModuleImpl::withdrawProtocolFees(const LogosMap& request) {
+    auto error = [](const std::string& err) {
+        return LogosMap{{"status", "error"}, {"error", err}};
+    };
+
+    const std::string amm_program_id = ammProgramId();
+    if (amm_program_id.empty())
+        return error("config_missing");
+
+    // The plan needs the config account to decode the admin authority (the sole signer) and to
+    // derive the token's protocol-fee PDA under this namespace.
+    const json config = readConfig();
+    if (config.is_null())
+        return error("config_missing");
+
+    const std::string token_definition = normalizeAccountId(jStr(request, "tokenDefinitionId"));
+    const std::string destination = normalizeAccountId(jStr(request, "destinationId"));
+    if (token_definition.empty() || destination.empty())
+        return error("invalid_account_id");
+
+    // amount may arrive as a JSON number (UI) or a decimal string (CLI); the FFI wants a decimal.
+    std::string amount_decimal;
+    if (!jsonAmountToDecimal(request.value("amount", json()), amount_decimal))
+        return error("invalid_amount");
+
+    const FfiResult planResult = call(amm_withdraw_protocol_fees_plan, json{
+        {"ammProgramId", amm_program_id},
+        {"config", config},
+        {"tokenDefinitionId", token_definition},
+        {"destinationId", destination},
+        {"amount", amount_decimal},
+    });
+    if (!planResult.ok)
+        return error(planResult.error.empty() ? "backend_error" : planResult.error);
+    const json plan = planResult.value;
+
+    const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
+    const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
+    const std::string program_id = jStr(plan, "programId");
+
+    AMM_TRACE("withdrawProtocolFees: SUBMIT programId=" << program_id
+              << " accounts=" << accounts.size());
+
+    const std::string fee_payer = feePayerFor(jStr(request, "feePayerId"), accounts, signers);
+    if (fee_payer.empty())
+        return error("invalid_fee_payer");
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
+    AMM_TRACE("withdrawProtocolFees: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
     if (!obj.is_object() || !obj.value("success", false))
@@ -481,7 +640,7 @@ LogosMap AmmModuleImpl::oracleSetupSubmit(const LogosMap& request, bool observat
         return error("config_missing");
 
     // The plan derives the feed PDAs from the config's twap_oracle_program_id + the pool.
-    const json config = readConfig(amm_program_id);
+    const json config = readConfig();
     if (config.is_null())
         return error("config_missing");
 
@@ -499,11 +658,10 @@ LogosMap AmmModuleImpl::oracleSetupSubmit(const LogosMap& request, bool observat
     } else if (window_json.is_number_integer() && window_json.get<int64_t>() > 0) {
         window = window_json.get<uint64_t>();
     } else if (window_json.is_string()) {
-        try {
-            window = std::stoull(window_json.get<std::string>());
-        } catch (...) {
+        const std::string value = window_json.get<std::string>();
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), window);
+        if (result.ec != std::errc() || result.ptr != value.data() + value.size())
             window = 0;
-        }
     }
     if (window == 0)
         return error("invalid_window");
@@ -524,21 +682,36 @@ LogosMap AmmModuleImpl::oracleSetupSubmit(const LogosMap& request, bool observat
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
     const std::vector<uint8_t> instruction =
-        jsonWordsToLeBytes(plan.value("instruction", json::array()));
+        jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
 
-    // Surface a stable error code when the target PDA already exists instead of failing at submit.
+    // Both oracle instructions require an existing AMM-owned pool.
+    if (accounts.size() > 1) {
+        const json pool = readPoolAccount(accounts[1], amm_program_id);
+        if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+            return error(pool_error);
+        if (jStr(pool, "status") != "ok")
+            return error("no_pool");
+    }
+
+    // A missing public account is returned as Account::default(), not a failed read.
+    // The guest rejects every non-default account, including funded empty accounts.
     const size_t target_index = observations ? 3 : 2;
     if (accounts.size() > target_index) {
         const json existing = readPublicAccount(accounts[target_index]);
-        if (jStr(existing, "status") == "ok")
+        if (jStr(existing, "status") != "ok")
+            return error("account_read_failed");
+        if (!isDefaultAccount(existing.at("account")))
             return error("already_exists");
     }
 
     AMM_TRACE("oracleSetup(" << (observations ? "observations" : "priceAccount")
               << "): SUBMIT programId=" << program_id << " accounts=" << accounts.size());
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(jStr(request, "feePayerId"), accounts, signers);
+    if (fee_payer.empty())
+        return error("invalid_fee_payer");
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("oracleSetup: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
@@ -580,29 +753,41 @@ LogosMap AmmModuleImpl::swapExactInQuote(const std::string& token_in_hex,
     if (token_in.empty() || token_out.empty())
         return error("invalid_token_id");
 
+    // A configured program id but no config id is still an unconfigured instance. Read
+    // and null-check the config here so we return a stable config_missing rather than
+    // letting a null `config` fail PoolIdRequest deserialization as opaque backend_error.
+    const json config = readConfig();
+    if (config.is_null())
+        return error("config_missing");
+
     // Derive the pool id (config-free) and read the pool account; its raw data is
     // handed to the pricing op. An absent account has no data → `no_pool`.
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", config},
         {"tokenInId", token_in},
         {"tokenOutId", token_out},
     });
     if (!poolId.ok)
         return error(poolId.error.empty() ? "backend_error" : poolId.error);
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return error(pool_error);
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     const FfiResult quoteResult = call(amm_swap_exact_in_quote, json{
         {"tokenInId", token_in},
         {"tokenOutId", token_out},
-        {"amountInRaw", amount_in_decimal},
+        {"amountIn", amount_in_decimal},
         {"slippageBps", slippage_bps},
+        // The swap fee is instance-wide (AmmConfig::swap_fee_bps); the quote reads it from config.
+        {"config", config},
         {"poolData", pool_data},
     });
     if (!quoteResult.ok)
         return error(quoteResult.error.empty() ? "backend_error" : quoteResult.error);
 
-    // Success: wrap the priced payload { expectedOutRaw, minReceivedRaw,
+    // Success: wrap the priced payload { expectedOut, minReceived,
     // priceImpactBps } in the standard envelope.
     LogosMap out = quoteResult.value;
     out["status"] = "ok";
@@ -622,6 +807,9 @@ LogosMap AmmModuleImpl::swapExactOutQuote(const std::string& token_in_hex,
     if (!jsonAmountToDecimal(amount_out, amount_out_decimal))
         return error("bad_amount");
 
+    if (slippage_bps < 0 || slippage_bps >= 10000)
+        return error("invalid_slippage");
+
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty())
         return error("config_missing");
@@ -631,29 +819,41 @@ LogosMap AmmModuleImpl::swapExactOutQuote(const std::string& token_in_hex,
     const std::string token_in = normalizeAccountId(token_in_hex);
     const std::string token_out = normalizeAccountId(token_out_hex);
 
+    // A configured program id but no config id is still an unconfigured instance. Read
+    // and null-check the config here so we return a stable config_missing rather than
+    // letting a null `config` fail PoolIdRequest deserialization as opaque backend_error.
+    const json config = readConfig();
+    if (config.is_null())
+        return error("config_missing");
+
     // Derive the pool id (config-free) and read the pool account; its raw data is
     // handed to the pricing op. An absent account has no data → `no_pool`.
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", config},
         {"tokenInId", token_in},
         {"tokenOutId", token_out},
     });
     if (!poolId.ok)
         return error(poolId.error.empty() ? "backend_error" : poolId.error);
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return error(pool_error);
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     const FfiResult quoteResult = call(amm_swap_exact_out_quote, json{
         {"tokenInId", token_in},
         {"tokenOutId", token_out},
-        {"amountOutRaw", amount_out_decimal},
+        {"amountOut", amount_out_decimal},
         {"slippageBps", slippage_bps},
+        // The swap fee is instance-wide (AmmConfig::swap_fee_bps); the quote reads it from config.
+        {"config", config},
         {"poolData", pool_data},
     });
     if (!quoteResult.ok)
         return error(quoteResult.error.empty() ? "backend_error" : quoteResult.error);
 
-    // Success: wrap { requiredInRaw, maxInRaw, priceImpactBps } in the envelope.
+    // Success: wrap { requiredIn, maxIn, priceImpactBps } in the envelope.
     LogosMap out = quoteResult.value;
     out["status"] = "ok";
     out["error"] = "";
@@ -666,7 +866,8 @@ std::string AmmModuleImpl::swapExactInput(const std::string& def_a_hex,
                                           const std::string& user_output_holding_hex,
                                           const nlohmann::json& amount_in,
                                           const nlohmann::json& min_out,
-                                          const nlohmann::json& deadline) {
+                                          const nlohmann::json& deadline,
+                                          const std::string& fee_payer_hex) {
     std::string amount_in_decimal;
     std::string min_out_decimal;
     std::string deadline_decimal;
@@ -679,11 +880,11 @@ std::string AmmModuleImpl::swapExactInput(const std::string& def_a_hex,
 
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty()) {
-        AMM_TRACE("swapExactInput: FAIL no program id (AMM_PROGRAM_BIN unset/unreadable)");
+        AMM_TRACE("swapExactInput: FAIL no program id (no registry selection, AMM_PROGRAM_ID unset)");
         return {};
     }
 
-    const json config = readConfig(amm_program_id);
+    const json config = readConfig();
     if (config.is_null()) {
         AMM_TRACE("swapExactInput: FAIL config_id op failed");
         return {};
@@ -704,6 +905,7 @@ std::string AmmModuleImpl::swapExactInput(const std::string& def_a_hex,
     // the vaults in the pool's creation order — see amm_swap_exact_in_plan).
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", readConfig()},
         {"tokenInId", def_a},
         {"tokenOutId", def_b},
     });
@@ -711,7 +913,11 @@ std::string AmmModuleImpl::swapExactInput(const std::string& def_a_hex,
         AMM_TRACE("swapExactInput: FAIL amm_pool_id");
         return {};
     }
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (!poolAccountError(pool).empty()) {
+        AMM_TRACE("swapExactInput: FAIL pool read " << jStr(pool, "status"));
+        return {};
+    }
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     // amm_swap_exact_in_plan resolves the pool accounts, encodes SwapExactInput,
@@ -736,14 +942,19 @@ std::string AmmModuleImpl::swapExactInput(const std::string& def_a_hex,
 
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
-    const std::vector<uint8_t> instruction = jsonWordsToLeBytes(plan.value("instruction", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
 
     AMM_TRACE("swapExactInput: SUBMIT programId=" << program_id
               << " instrBytes=" << instruction.size() << " accounts=" << accounts.size());
 
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(fee_payer_hex, accounts, signers);
+    if (fee_payer.empty()) {
+        AMM_TRACE("swapExactInput: FAIL invalid fee payer");
+        return {};
+    }
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("swapExactInput: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
@@ -760,7 +971,8 @@ std::string AmmModuleImpl::swapExactOutput(const std::string& def_a_hex,
                                            const std::string& user_output_holding_hex,
                                            const nlohmann::json& amount_out,
                                            const nlohmann::json& max_in,
-                                           const nlohmann::json& deadline) {
+                                           const nlohmann::json& deadline,
+                                           const std::string& fee_payer_hex) {
     std::string amount_out_decimal;
     std::string max_in_decimal;
     std::string deadline_decimal;
@@ -773,11 +985,11 @@ std::string AmmModuleImpl::swapExactOutput(const std::string& def_a_hex,
 
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty()) {
-        AMM_TRACE("swapExactOutput: FAIL no program id (AMM_PROGRAM_BIN unset/unreadable)");
+        AMM_TRACE("swapExactOutput: FAIL no program id (no registry selection, AMM_PROGRAM_ID unset)");
         return {};
     }
 
-    const json config = readConfig(amm_program_id);
+    const json config = readConfig();
     if (config.is_null()) {
         AMM_TRACE("swapExactOutput: FAIL config_id op failed");
         return {};
@@ -794,6 +1006,7 @@ std::string AmmModuleImpl::swapExactOutput(const std::string& def_a_hex,
     // the vaults in the pool's creation order — see amm_swap_exact_out_plan).
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", readConfig()},
         {"tokenInId", def_a},
         {"tokenOutId", def_b},
     });
@@ -801,7 +1014,11 @@ std::string AmmModuleImpl::swapExactOutput(const std::string& def_a_hex,
         AMM_TRACE("swapExactOutput: FAIL amm_pool_id");
         return {};
     }
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (!poolAccountError(pool).empty()) {
+        AMM_TRACE("swapExactOutput: FAIL pool read " << jStr(pool, "status"));
+        return {};
+    }
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     // amm_swap_exact_out_plan resolves the pool accounts, encodes SwapExactOutput,
@@ -826,14 +1043,19 @@ std::string AmmModuleImpl::swapExactOutput(const std::string& def_a_hex,
 
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
-    const std::vector<uint8_t> instruction = jsonWordsToLeBytes(plan.value("instruction", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
 
     AMM_TRACE("swapExactOutput: SUBMIT programId=" << program_id
               << " instrBytes=" << instruction.size() << " accounts=" << accounts.size());
 
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(fee_payer_hex, accounts, signers);
+    if (fee_payer.empty()) {
+        AMM_TRACE("swapExactOutput: FAIL invalid fee payer");
+        return {};
+    }
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("swapExactOutput: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
@@ -856,7 +1078,7 @@ LogosMap AmmModuleImpl::createPoolQuote(const LogosMap& request) {
     if (token_a.empty() || token_b.empty())
         return error("invalid_token_id");
 
-    // amountARaw/amountBRaw arrive as a JSON number (CLI) or decimal string (UI);
+    // amountA/amountB arrive as a JSON number (CLI) or decimal string (UI);
     // coerce to canonical decimal strings (rejects floats — see jsonAmountToDecimal).
     // If an amount field is present but malformed, return bad_amount; otherwise leave it
     // out so the FFI returns amount_required.
@@ -864,30 +1086,30 @@ LogosMap AmmModuleImpl::createPoolQuote(const LogosMap& request) {
         {"tokenAId", token_a},
         {"tokenBId", token_b},
     };
-    // priceRaw is the Q64.64 opening price; used when no amounts are supplied
+    // price is the Q64.64 opening price; used when no amounts are supplied
     // (price-only ⇒ the op returns the minimum opening deposit). Left out if absent.
     std::string price_decimal;
-    if (jsonAmountToDecimal(request.value("priceRaw", json()), price_decimal))
-        quoteRequest["priceRaw"] = price_decimal;
-    if (request.contains("amountARaw")) {
+    if (jsonAmountToDecimal(request.value("price", json()), price_decimal))
+        quoteRequest["price"] = price_decimal;
+    if (request.contains("amountA")) {
         std::string amount_a_decimal;
-        if (!jsonAmountToDecimal(request.at("amountARaw"), amount_a_decimal))
+        if (!jsonAmountToDecimal(request.at("amountA"), amount_a_decimal))
             return error("bad_amount");
-        quoteRequest["amountARaw"] = amount_a_decimal;
+        quoteRequest["amountA"] = amount_a_decimal;
     }
-    if (request.contains("amountBRaw")) {
+    if (request.contains("amountB")) {
         std::string amount_b_decimal;
-        if (!jsonAmountToDecimal(request.at("amountBRaw"), amount_b_decimal))
+        if (!jsonAmountToDecimal(request.at("amountB"), amount_b_decimal))
             return error("bad_amount");
-        quoteRequest["amountBRaw"] = amount_b_decimal;
+        quoteRequest["amountB"] = amount_b_decimal;
     }
 
     const FfiResult quoteResult = call(amm_create_pool_quote, quoteRequest);
     if (!quoteResult.ok)
         return error(quoteResult.error.empty() ? "backend_error" : quoteResult.error);
 
-    // Success: wrap { actualAmountARaw, actualAmountBRaw, minimumAmountARaw,
-    // minimumAmountBRaw, expectedLpRaw, lockedLpRaw, priceRaw } in the envelope.
+    // Success: wrap { actualAmountA, actualAmountB, minimumAmountA,
+    // minimumAmountB, expectedLp, lockedLp, price } in the envelope.
     LogosMap out = quoteResult.value;
     out["status"] = "ok";
     out["error"] = "";
@@ -899,7 +1121,7 @@ LogosMap AmmModuleImpl::createPool(const LogosMap& request) {
         return LogosMap{{"status", "error"}, {"error", err}};
     };
 
-    // config_missing == no program id from AMM_PROGRAM_BIN (same as swapExactInQuote).
+    // config_missing == no program id (registry selection or AMM_PROGRAM_ID; same as swapExactInQuote).
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty())
         return error("config_missing");
@@ -907,11 +1129,9 @@ LogosMap AmmModuleImpl::createPool(const LogosMap& request) {
     // amm_create_pool_plan needs the config account for the twap program id the
     // current-tick PDA derives from; a bad/absent config surfaces from the plan as
     // config_unavailable (no bespoke check here — same as the swap plans).
-    const FfiResult configResult =
-        call(amm_config_id, json{{"ammProgramId", amm_program_id}});
-    if (!configResult.ok)
+    const json config = readConfig();
+    if (config.is_null())
         return error("backend_error");
-    const json config = readPublicAccount(jStr(configResult.value, "configId"));
 
     // Normalize the pair + user holdings (incl. the caller-provided LP holding) to hex
     // (base58 tolerated — transitional). A new pool has no pre-existing LP holding, so
@@ -928,28 +1148,23 @@ LogosMap AmmModuleImpl::createPool(const LogosMap& request) {
     std::string amount_a_decimal;
     std::string amount_b_decimal;
     std::string deadline_decimal;
-    if (!jsonAmountToDecimal(request.value("amountARaw", json()), amount_a_decimal)
-        || !jsonAmountToDecimal(request.value("amountBRaw", json()), amount_b_decimal)
+    if (!jsonAmountToDecimal(request.value("amountA", json()), amount_a_decimal)
+        || !jsonAmountToDecimal(request.value("amountB", json()), amount_b_decimal)
         || !jsonAmountToDecimal(request.value("deadlineMs", json()), deadline_decimal))
         return error("bad_amount");
 
-    // feeBps deserializes into a u32 in the plan request, so a missing / null / float / string
-    // value would fail the FFI's serde parse and leak an "invalid request JSON" error instead of
-    // a stable code. Require a JSON integer here; fee-tier support is validated in the plan op.
-    const json fee_val = request.value("feeBps", json());
-    if (!fee_val.is_number_integer())
-        return error("bad_fee_bps_amount");
-
+    // The swap fee is set once per namespace at initialize (AmmConfig::swap_fee_bps); pools no
+    // longer carry a fee, so pool creation takes none.
+    //
     // amm_create_pool_plan resolves the pool accounts (canonicalizing the pair),
-    // encodes NewDefinition (with the fee), and returns a ready-to-submit plan.
+    // encodes NewDefinition, and returns a ready-to-submit plan.
     const FfiResult planResult = call(amm_create_pool_plan, json{
         {"ammProgramId", amm_program_id},
         {"config", config},
         {"tokenAId", token_a},
         {"tokenBId", token_b},
-        {"amountARaw", amount_a_decimal},
-        {"amountBRaw", amount_b_decimal},
-        {"feeBps", fee_val},
+        {"amountA", amount_a_decimal},
+        {"amountB", amount_b_decimal},
         {"deadlineMs", deadline_decimal},
         {"userHoldingAId", holding_a},
         {"userHoldingBId", holding_b},
@@ -961,14 +1176,27 @@ LogosMap AmmModuleImpl::createPool(const LogosMap& request) {
 
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
-    const std::vector<uint8_t> instruction = jsonWordsToLeBytes(plan.value("instruction", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
+
+    // A fresh pool PDA must still be default at submission time. The guest repeats
+    // this check, which remains authoritative if another transaction wins the race.
+    if (accounts.size() > 1) {
+        const json pool = readPoolAccount(accounts[1], amm_program_id);
+        if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+            return error(pool_error);
+        if (jStr(pool, "status") == "ok")
+            return error("already_exists");
+    }
 
     AMM_TRACE("createPool: SUBMIT programId=" << program_id
               << " instrBytes=" << instruction.size() << " accounts=" << accounts.size());
 
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(jStr(request, "feePayerId"), accounts, signers);
+    if (fee_payer.empty())
+        return error("invalid_fee_payer");
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("createPool: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
@@ -996,24 +1224,34 @@ LogosMap AmmModuleImpl::addLiquidityQuote(const LogosMap& request) {
 
     std::string max_a_decimal;
     std::string max_b_decimal;
-    if (!jsonAmountToDecimal(request.value("maxAmountARaw", json()), max_a_decimal)
-        || !jsonAmountToDecimal(request.value("maxAmountBRaw", json()), max_b_decimal))
+    if (!jsonAmountToDecimal(request.value("maxAmountA", json()), max_a_decimal)
+        || !jsonAmountToDecimal(request.value("maxAmountB", json()), max_b_decimal))
         return error("bad_amount");
+
+    // A configured program id but no config id is still an unconfigured instance. Read
+    // and null-check the config here so we return a stable config_missing rather than
+    // letting a null `config` fail PoolIdRequest deserialization as opaque backend_error.
+    const json config = readConfig();
+    if (config.is_null())
+        return error("config_missing");
 
     // Derive the pool id (config-free) and read the pool account; its raw data is handed
     // to the pricing op. An absent account has no data → `no_pool`.
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", config},
         {"tokenInId", token_a},
         {"tokenOutId", token_b},
     });
     if (!poolId.ok)
         return error(poolId.error.empty() ? "backend_error" : poolId.error);
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return error(pool_error);
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     // slippageBps is a fraction of 100% in basis points; the pricing op uses it to derive
-    // minimumLpRaw (the LP floor the submit accepts). Require an integer JSON number and reject
+    // minimumLp (the LP floor the submit accepts). Require an integer JSON number and reject
     // everything else with a stable invalid_slippage: is_number() would also accept a float
     // (and get<int64_t>() on a number_float THROWS, terminating the module), while a string /
     // bool would otherwise fall through to a silent 0. A missing field defaults to 0 (no
@@ -1028,15 +1266,16 @@ LogosMap AmmModuleImpl::addLiquidityQuote(const LogosMap& request) {
     const FfiResult quoteResult = call(amm_add_liquidity_quote, json{
         {"tokenAId", token_a},
         {"tokenBId", token_b},
-        {"maxAmountARaw", max_a_decimal},
-        {"maxAmountBRaw", max_b_decimal},
+        {"maxAmountA", max_a_decimal},
+        {"maxAmountB", max_b_decimal},
         {"slippageBps", slippage_bps},
         {"poolData", pool_data},
     });
     if (!quoteResult.ok)
         return error(quoteResult.error.empty() ? "backend_error" : quoteResult.error);
 
-    // Success: wrap { amountARaw, amountBRaw, expectedLpRaw, minimumLpRaw, priceRaw }.
+    // Success: wrap { amountA, amountB, expectedLp, minimumLp, price, lpDefinitionId }.
+    // (lpDefinitionId is the pool's LP token so the UI can offer existing LP holdings.)
     LogosMap out = quoteResult.value;
     out["status"] = "ok";
     out["error"] = "";
@@ -1048,18 +1287,16 @@ LogosMap AmmModuleImpl::addLiquidity(const LogosMap& request) {
         return LogosMap{{"status", "error"}, {"error", err}};
     };
 
-    // config_missing == no program id from AMM_PROGRAM_BIN (same as createPool).
+    // config_missing == no program id (registry selection or AMM_PROGRAM_ID; same as createPool).
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty())
         return error("config_missing");
 
     // amm_add_liquidity_plan needs the config account for the twap program id the
     // current-tick PDA derives from; a bad/absent config surfaces from the plan.
-    const FfiResult configResult =
-        call(amm_config_id, json{{"ammProgramId", amm_program_id}});
-    if (!configResult.ok)
+    const json config = readConfig();
+    if (config.is_null())
         return error("backend_error");
-    const json config = readPublicAccount(jStr(configResult.value, "configId"));
 
     // Normalize the pair + user holdings (incl. the LP holding that receives the minted LP)
     // to hex (base58 tolerated — transitional).
@@ -1076,9 +1313,9 @@ LogosMap AmmModuleImpl::addLiquidity(const LogosMap& request) {
     std::string max_b_decimal;
     std::string min_lp_decimal;
     std::string deadline_decimal;
-    if (!jsonAmountToDecimal(request.value("maxAmountARaw", json()), max_a_decimal)
-        || !jsonAmountToDecimal(request.value("maxAmountBRaw", json()), max_b_decimal)
-        || !jsonAmountToDecimal(request.value("minLpRaw", json()), min_lp_decimal)
+    if (!jsonAmountToDecimal(request.value("maxAmountA", json()), max_a_decimal)
+        || !jsonAmountToDecimal(request.value("maxAmountB", json()), max_b_decimal)
+        || !jsonAmountToDecimal(request.value("minLp", json()), min_lp_decimal)
         || !jsonAmountToDecimal(request.value("deadlineMs", json()), deadline_decimal))
         return error("bad_amount");
 
@@ -1086,12 +1323,15 @@ LogosMap AmmModuleImpl::addLiquidity(const LogosMap& request) {
     // asserts the provided vaults/LP against them — see amm_add_liquidity_plan).
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", readConfig()},
         {"tokenInId", token_a},
         {"tokenOutId", token_b},
     });
     if (!poolId.ok)
         return error(poolId.error.empty() ? "backend_error" : poolId.error);
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return error(pool_error);
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     // amm_add_liquidity_plan resolves the pool accounts (canonicalizing the pair), encodes
@@ -1101,9 +1341,9 @@ LogosMap AmmModuleImpl::addLiquidity(const LogosMap& request) {
         {"config", config},
         {"tokenAId", token_a},
         {"tokenBId", token_b},
-        {"maxAmountARaw", max_a_decimal},
-        {"maxAmountBRaw", max_b_decimal},
-        {"minLpRaw", min_lp_decimal},
+        {"maxAmountA", max_a_decimal},
+        {"maxAmountB", max_b_decimal},
+        {"minLp", min_lp_decimal},
         {"deadlineMs", deadline_decimal},
         {"userHoldingAId", holding_a},
         {"userHoldingBId", holding_b},
@@ -1116,14 +1356,17 @@ LogosMap AmmModuleImpl::addLiquidity(const LogosMap& request) {
 
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
-    const std::vector<uint8_t> instruction = jsonWordsToLeBytes(plan.value("instruction", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
 
     AMM_TRACE("addLiquidity: SUBMIT programId=" << program_id
               << " instrBytes=" << instruction.size() << " accounts=" << accounts.size());
 
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(jStr(request, "feePayerId"), accounts, signers);
+    if (fee_payer.empty())
+        return error("invalid_fee_payer");
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("addLiquidity: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
@@ -1149,19 +1392,29 @@ LogosMap AmmModuleImpl::removeLiquidityQuote(const LogosMap& request) {
         return error("config_missing");
 
     std::string lp_amount_decimal;
-    if (!jsonAmountToDecimal(request.value("lpAmountRaw", json()), lp_amount_decimal))
+    if (!jsonAmountToDecimal(request.value("lpAmount", json()), lp_amount_decimal))
         return error("bad_amount");
+
+    // A configured program id but no config id is still an unconfigured instance. Read
+    // and null-check the config here so we return a stable config_missing rather than
+    // letting a null `config` fail PoolIdRequest deserialization as opaque backend_error.
+    const json config = readConfig();
+    if (config.is_null())
+        return error("config_missing");
 
     // Derive the pool id (config-free) and read the pool account; its raw data is handed to
     // the pricing op. An absent account has no data → `no_pool`.
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", config},
         {"tokenInId", token_a},
         {"tokenOutId", token_b},
     });
     if (!poolId.ok)
         return error(poolId.error.empty() ? "backend_error" : poolId.error);
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return error(pool_error);
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     // slippageBps derives the minimumAmount*Raw floors the submit enforces. Require an integer
@@ -1180,14 +1433,14 @@ LogosMap AmmModuleImpl::removeLiquidityQuote(const LogosMap& request) {
     const FfiResult quoteResult = call(amm_remove_liquidity_quote, json{
         {"tokenAId", token_a},
         {"tokenBId", token_b},
-        {"lpAmountRaw", lp_amount_decimal},
+        {"lpAmount", lp_amount_decimal},
         {"slippageBps", slippage_bps},
         {"poolData", pool_data},
     });
     if (!quoteResult.ok)
         return error(quoteResult.error.empty() ? "backend_error" : quoteResult.error);
 
-    // Success: wrap { amountARaw, amountBRaw, minimumAmountARaw, minimumAmountBRaw, priceRaw }.
+    // Success: wrap { amountA, amountB, minimumAmountA, minimumAmountB, price }.
     LogosMap out = quoteResult.value;
     out["status"] = "ok";
     out["error"] = "";
@@ -1199,18 +1452,16 @@ LogosMap AmmModuleImpl::removeLiquidity(const LogosMap& request) {
         return LogosMap{{"status", "error"}, {"error", err}};
     };
 
-    // config_missing == no program id from AMM_PROGRAM_BIN (same as addLiquidity).
+    // config_missing == no program id (registry selection or AMM_PROGRAM_ID; same as addLiquidity).
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty())
         return error("config_missing");
 
     // amm_remove_liquidity_plan needs the config account for the twap program id the
     // current-tick PDA derives from; a bad/absent config surfaces from the plan.
-    const FfiResult configResult =
-        call(amm_config_id, json{{"ammProgramId", amm_program_id}});
-    if (!configResult.ok)
+    const json config = readConfig();
+    if (config.is_null())
         return error("backend_error");
-    const json config = readPublicAccount(jStr(configResult.value, "configId"));
 
     // Normalize the pair + user holdings. Unlike add/create there is no fresh account: the LP
     // holding already exists (it is burned) and the token a/b holdings receive the withdrawal.
@@ -1227,9 +1478,9 @@ LogosMap AmmModuleImpl::removeLiquidity(const LogosMap& request) {
     std::string min_a_decimal;
     std::string min_b_decimal;
     std::string deadline_decimal;
-    if (!jsonAmountToDecimal(request.value("lpAmountRaw", json()), lp_amount_decimal)
-        || !jsonAmountToDecimal(request.value("minAmountARaw", json()), min_a_decimal)
-        || !jsonAmountToDecimal(request.value("minAmountBRaw", json()), min_b_decimal)
+    if (!jsonAmountToDecimal(request.value("lpAmount", json()), lp_amount_decimal)
+        || !jsonAmountToDecimal(request.value("minAmountA", json()), min_a_decimal)
+        || !jsonAmountToDecimal(request.value("minAmountB", json()), min_b_decimal)
         || !jsonAmountToDecimal(request.value("deadlineMs", json()), deadline_decimal))
         return error("bad_amount");
 
@@ -1237,12 +1488,15 @@ LogosMap AmmModuleImpl::removeLiquidity(const LogosMap& request) {
     // asserts the provided vaults/LP against them — see amm_remove_liquidity_plan).
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", readConfig()},
         {"tokenInId", token_a},
         {"tokenOutId", token_b},
     });
     if (!poolId.ok)
         return error(poolId.error.empty() ? "backend_error" : poolId.error);
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return error(pool_error);
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     // amm_remove_liquidity_plan resolves the pool accounts, encodes RemoveLiquidity (with the
@@ -1252,9 +1506,9 @@ LogosMap AmmModuleImpl::removeLiquidity(const LogosMap& request) {
         {"config", config},
         {"tokenAId", token_a},
         {"tokenBId", token_b},
-        {"lpAmountRaw", lp_amount_decimal},
-        {"minAmountARaw", min_a_decimal},
-        {"minAmountBRaw", min_b_decimal},
+        {"lpAmount", lp_amount_decimal},
+        {"minAmountA", min_a_decimal},
+        {"minAmountB", min_b_decimal},
         {"deadlineMs", deadline_decimal},
         {"userHoldingAId", holding_a},
         {"userHoldingBId", holding_b},
@@ -1267,14 +1521,17 @@ LogosMap AmmModuleImpl::removeLiquidity(const LogosMap& request) {
 
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
-    const std::vector<uint8_t> instruction = jsonWordsToLeBytes(plan.value("instruction", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
 
     AMM_TRACE("removeLiquidity: SUBMIT programId=" << program_id
               << " instrBytes=" << instruction.size() << " accounts=" << accounts.size());
 
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(jStr(request, "feePayerId"), accounts, signers);
+    if (fee_payer.empty())
+        return error("invalid_fee_payer");
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("removeLiquidity: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
@@ -1289,18 +1546,16 @@ LogosMap AmmModuleImpl::syncReserves(const LogosMap& request) {
         return LogosMap{{"status", "error"}, {"error", err}};
     };
 
-    // config_missing == no program id from AMM_PROGRAM_BIN (same as the other submits).
+    // config_missing == no program id (registry selection or AMM_PROGRAM_ID; same as the other submits).
     const std::string amm_program_id = ammProgramId();
     if (amm_program_id.empty())
         return error("config_missing");
 
     // amm_sync_reserves_plan needs the config account for the twap program id the current-tick
     // PDA derives from; a bad/absent config surfaces from the plan.
-    const FfiResult configResult =
-        call(amm_config_id, json{{"ammProgramId", amm_program_id}});
-    if (!configResult.ok)
+    const json config = readConfig();
+    if (config.is_null())
         return error("backend_error");
-    const json config = readPublicAccount(jStr(configResult.value, "configId"));
 
     // Normalize the pair to hex (transitional). Sync has no user inputs beyond the pair — no
     // holdings, amounts, or deadline, and nothing signs.
@@ -1313,12 +1568,15 @@ LogosMap AmmModuleImpl::syncReserves(const LogosMap& request) {
     // vaults against them — see amm_sync_reserves_plan).
     const FfiResult poolId = call(amm_pool_id, json{
         {"ammProgramId", amm_program_id},
+        {"config", readConfig()},
         {"tokenInId", token_a},
         {"tokenOutId", token_b},
     });
     if (!poolId.ok)
         return error(poolId.error.empty() ? "backend_error" : poolId.error);
-    const json pool = readPublicAccount(jStr(poolId.value, "poolId"));
+    const json pool = readPoolAccount(jStr(poolId.value, "poolId"), amm_program_id);
+    if (const std::string pool_error = poolAccountError(pool); !pool_error.empty())
+        return error(pool_error);
     const std::string pool_data = jStr(pool.value("account", json::object()), "data");
 
     const FfiResult planResult = call(amm_sync_reserves_plan, json{
@@ -1334,14 +1592,17 @@ LogosMap AmmModuleImpl::syncReserves(const LogosMap& request) {
 
     const std::vector<std::string> accounts = jsonStrVec(plan.value("accountIds", json::array()));
     const std::vector<bool> signers = jsonBoolVec(plan.value("signingRequirements", json::array()));
-    const std::vector<uint8_t> instruction = jsonWordsToLeBytes(plan.value("instruction", json::array()));
+    const std::vector<uint8_t> instruction = jsonInstructionBytes(plan.value("instruction", json::array()));
     const std::string program_id = jStr(plan, "programId");
 
     AMM_TRACE("syncReserves: SUBMIT programId=" << program_id
               << " instrBytes=" << instruction.size() << " accounts=" << accounts.size());
 
-    const std::string reply = modules().logos_execution_zone.send_generic_public_transaction(
-        accounts, signers, instruction, program_id);
+    const std::string fee_payer = feePayerFor(jStr(request, "feePayerId"), accounts, signers);
+    if (fee_payer.empty())
+        return error("invalid_fee_payer");
+    const std::string reply = modules().lez_core.send_generic_public_transaction(
+        accounts, signers, instruction, program_id, fee_payer);
     AMM_TRACE("syncReserves: tx reply=" << reply);
 
     const auto obj = json::parse(reply, nullptr, /*allow_exceptions=*/false);
@@ -1358,11 +1619,9 @@ LogosList AmmModuleImpl::tokenHoldings(bool wallet_open) {
 
     // The config gives the token_program_id that identifies which wallet accounts
     // are token holdings (decoded by the FFI op).
-    const FfiResult configResult =
-        call(amm_config_id, json{{"ammProgramId", amm_program_id}});
-    if (!configResult.ok)
+    const json config = readConfig();
+    if (config.is_null())
         return LogosList::array();
-    const json config = readPublicAccount(jStr(configResult.value, "configId"));
 
     // Fresh wallet read each call — the selector wants current holdings/balances.
     const json wallet_accounts = walletAccountReads(wallet_open);
@@ -1402,11 +1661,9 @@ LogosList AmmModuleImpl::resolveTokens(const LogosMap& request, bool wallet_open
         return LogosList::array();
 
     // The config gives the token_program_id the FFI needs to decode definitions/holdings.
-    const FfiResult configResult =
-        call(amm_config_id, json{{"ammProgramId", amm_program_id}});
-    if (!configResult.ok)
+    const json config = readConfig();
+    if (config.is_null())
         return LogosList::array();
-    const json config = readPublicAccount(jStr(configResult.value, "configId"));
 
     // Normalize the app-provided ids (base58 or hex) → hex, de-dup, and read each
     // definition account. The FFI is stateless, so it gets the reads pre-fetched.

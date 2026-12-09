@@ -1,6 +1,7 @@
 #include "TokenUiBackend.h"
 
 #include <QMap>
+#include <QPointer>
 #include <QVariant>
 #include <QVariantList>
 #include <QVariantMap>
@@ -107,15 +108,21 @@ QString TokenUiBackend::getBalance(QString accountIdHex, bool isPublic)
 
 QString TokenUiBackend::createNewDefault(QString password)
 {
+    const QPointer<TokenUiBackend> guard(this);
     const QString mnemonic = m_walletController->createDefaultWallet(password);
+    if (!guard)
+        return {};
     syncWalletState();
     return mnemonic;
 }
 
 QString TokenUiBackend::createNew(QString configPath, QString storagePath, QString password)
 {
+    const QPointer<TokenUiBackend> guard(this);
     const QString mnemonic = m_walletController->createWallet(
         configPath, storagePath, password);
+    if (!guard)
+        return {};
     syncWalletState();
     return mnemonic;
 }
@@ -125,6 +132,12 @@ bool TokenUiBackend::openExisting()
     const bool opened = m_walletController->open();
     syncWalletState();
     return opened;
+}
+
+void TokenUiBackend::cancelSync()
+{
+    m_walletController->cancelSync();
+    syncWalletState();
 }
 
 void TokenUiBackend::disconnectWallet()
@@ -145,11 +158,35 @@ void TokenUiBackend::syncWalletState()
     setCurrentBlockHeight(state.currentBlockHeight);
     setSequencerAddr(state.sequencerAddress);
     setSequencerReachable(state.sequencerReachable);
+    setFeePayerId(state.feePayerId);
+    setSyncError(state.syncError);
+    setSyncStatus(state.syncStatus);
+    setInitialSync(state.initialSync);
+    setSyncProgressKnown(state.syncProgressKnown);
+    setSyncCurrentBlock(state.syncCurrentBlock);
+    setSyncTargetBlock(state.syncTargetBlock);
+    setSyncRemainingBlocks(state.syncRemainingBlocks);
+}
+
+bool TokenUiBackend::setFeePayer(QString accountId)
+{
+    return m_walletController->setFeePayer(accountId);
 }
 
 QVariantMap TokenUiBackend::walletUnavailable() const
 {
     return errorResult(QStringLiteral("wallet_unavailable"));
+}
+
+// Every submit needs a synchronized wallet and a funded fee payer (LEZ charges public
+// transactions, and fresh create targets cannot pay). Empty when clear to submit.
+QVariantMap TokenUiBackend::submitBlocked() const
+{
+    if (!m_walletController->state().canSubmit())
+        return walletUnavailable();
+    if (m_walletController->state().feePayerId.isEmpty())
+        return errorResult(QStringLiteral("fee_payer_required"));
+    return {};
 }
 
 QVariantMap TokenUiBackend::refreshAfterSubmit(QVariantMap result)
@@ -183,19 +220,27 @@ QVariantMap TokenUiBackend::inspectMetadata(QString metadataId)
 
 QVariantMap TokenUiBackend::walletTokenAccounts()
 {
-    if (!m_walletController->state().isWalletOpen)
+    if (!m_walletController->state().canSubmit())
         return walletUnavailable();
     return m_logos->token_module.walletTokenAccounts();
 }
 
-QVariantList TokenUiBackend::walletDefinitions()
+QVariantMap TokenUiBackend::walletDefinitions()
 {
-    if (!m_walletController->state().isWalletOpen)
-        return {};
+    // A failed read reports an error rather than an empty list, so callers can't mistake it for
+    // a wallet that holds no definitions.
+    const auto failure = [](const QString& error) {
+        return QVariantMap {
+            { QStringLiteral("status"), QStringLiteral("error") },
+            { QStringLiteral("error"), error },
+        };
+    };
+    if (!m_walletController->state().canSubmit())
+        return failure(QStringLiteral("wallet_not_ready"));
 
     const QVariantMap accountsResult = m_logos->token_module.walletTokenAccounts();
     if (!succeeded(accountsResult))
-        return {};
+        return failure(accountsResult.value(QStringLiteral("error")).toString());
 
     QMap<QString, QString> definitionIds;
     QMap<QString, QVariantList> holdingsByDefinition;
@@ -228,8 +273,12 @@ QVariantList TokenUiBackend::walletDefinitions()
     QVariantList records;
     for (auto definition = definitionIds.cbegin(); definition != definitionIds.cend(); ++definition) {
         const QVariantMap inspected = m_logos->token_module.inspectDefinition(definition.value());
-        if (!succeeded(inspected))
+        if (!succeeded(inspected)) {
+            const QString error = inspected.value(QStringLiteral("error")).toString();
+            if (error == QStringLiteral("backend_error"))
+                return failure(error);
             continue;
+        }
 
         const QVariantMap raw = inspected.value(QStringLiteral("definition")).toMap();
         if (raw.isEmpty())
@@ -342,18 +391,22 @@ QVariantList TokenUiBackend::walletDefinitions()
         records.append(record);
     }
 
-    return records;
+    return {
+        { QStringLiteral("status"), QStringLiteral("ok") },
+        { QStringLiteral("definitions"), records },
+    };
 }
 
 QVariantMap TokenUiBackend::createFungible(QString definitionTargetId,
                                             QString holdingTargetId, QString name,
                                             QString totalSupplyRaw, QString mintAuthority)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.createFungible(
         definitionTargetId, holdingTargetId, name,
-        QVariant::fromValue(totalSupplyRaw), mintAuthority));
+        QVariant::fromValue(totalSupplyRaw), mintAuthority,
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::createFungibleWithMetadata(
@@ -361,12 +414,13 @@ QVariantMap TokenUiBackend::createFungibleWithMetadata(
     QString name, QString totalSupplyRaw, QString mintAuthority,
     QString metadataStandard, QString uri, QString creators)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.createFungibleWithMetadata(
         definitionTargetId, holdingTargetId, metadataTargetId, name,
         QVariant::fromValue(totalSupplyRaw), mintAuthority, metadataStandard, uri,
-        creators));
+        creators,
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::createNonFungible(
@@ -374,78 +428,87 @@ QVariantMap TokenUiBackend::createNonFungible(
     QString metadataTargetId, QString name, QString printableSupplyRaw,
     QString metadataStandard, QString uri, QString creators)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.createNonFungible(
         definitionTargetId, masterHoldingTargetId, metadataTargetId, name,
-        QVariant::fromValue(printableSupplyRaw), metadataStandard, uri, creators));
+        QVariant::fromValue(printableSupplyRaw), metadataStandard, uri, creators,
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::initializeHolding(QString definitionId, QString holdingTargetId)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(
-        m_logos->token_module.initializeHolding(definitionId, holdingTargetId));
+        m_logos->token_module.initializeHolding(definitionId, holdingTargetId,
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::transfer(QString senderHoldingId, QString recipientHoldingId,
                                      QString amountRaw)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.transfer(
-        senderHoldingId, recipientHoldingId, QVariant::fromValue(amountRaw)));
+        senderHoldingId, recipientHoldingId, QVariant::fromValue(amountRaw),
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::burn(QString definitionId, QString holdingId, QString amountRaw)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.burn(
-        definitionId, holdingId, QVariant::fromValue(amountRaw)));
+        definitionId, holdingId, QVariant::fromValue(amountRaw),
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::mint(QString definitionId, QString holdingId, QString amountRaw)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.mint(
-        definitionId, holdingId, QVariant::fromValue(amountRaw)));
+        definitionId, holdingId, QVariant::fromValue(amountRaw),
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::mintWithAuthority(QString definitionId, QString holdingId,
                                                QString authorityId, QString amountRaw)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.mintWithAuthority(
-        definitionId, holdingId, authorityId, QVariant::fromValue(amountRaw)));
+        definitionId, holdingId, authorityId, QVariant::fromValue(amountRaw),
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::setAuthority(QString definitionId, QString newAuthority)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(
-        m_logos->token_module.setAuthority(definitionId, newAuthority));
+        m_logos->token_module.setAuthority(definitionId, newAuthority,
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::setAuthorityWithAuthority(QString definitionId,
                                                        QString authorityId,
                                                        QString newAuthority)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(m_logos->token_module.setAuthorityWithAuthority(
-        definitionId, authorityId, newAuthority));
+        definitionId, authorityId, newAuthority,
+        m_walletController->state().feePayerId));
 }
 
 QVariantMap TokenUiBackend::printNft(QString masterHoldingId,
                                      QString printedHoldingTargetId)
 {
-    if (!m_walletController->state().isWalletOpen)
-        return walletUnavailable();
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     return refreshAfterSubmit(
-        m_logos->token_module.printNft(masterHoldingId, printedHoldingTargetId));
+        m_logos->token_module.printNft(masterHoldingId, printedHoldingTargetId,
+        m_walletController->state().feePayerId));
 }

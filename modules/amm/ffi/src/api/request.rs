@@ -2,10 +2,17 @@ use serde::Deserialize;
 
 use crate::account::AccountRead;
 
+/// Derives a namespaced AMM instance's config PDA. `owner` (base58 account id) and `nonce`
+/// (64-char hex; omitted / empty ⇒ the all-zero default, i.e. the owner's default instance)
+/// select the instance. This is the one op that supplies the namespace directly — every other
+/// op derives it from the config account it is passed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigIdRequest {
     pub amm_program_id: String,
+    pub owner: String,
+    #[serde(default)]
+    pub nonce: String,
 }
 
 /// Decodes the singleton AMM config account. `config` is the read of the config PDA the module
@@ -27,6 +34,21 @@ pub struct TransferOwnershipPlanRequest {
     pub amm_program_id: String,
     pub config: AccountRead,
     pub new_authority_id: String,
+}
+
+/// Builds the `WithdrawProtocolFees` submission that moves accrued protocol fees for one token
+/// out to a destination holding. `config` is the read of the config PDA (the admin `authority` —
+/// the sole signer — is decoded from it); `token_definition_id` (hex) selects which token's
+/// protocol-fee PDA is drained; `destination_id` (hex) is an existing holding of that token that
+/// receives the fees; `amount` is the decimal (base-unit) amount to withdraw.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawProtocolFeesPlanRequest {
+    pub amm_program_id: String,
+    pub config: AccountRead,
+    pub token_definition_id: String,
+    pub destination_id: String,
+    pub amount: String,
 }
 
 /// Builds the `CreatePriceObservations` submission — seeds the pool's TWAP observations feed for a
@@ -92,6 +114,9 @@ pub struct SwapPairRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ResolvePoolRequest {
     pub pool: AccountRead,
+    /// AMM config account read — the fee shown for the pool is the instance-wide
+    /// `AmmConfig::swap_fee_bps`, no longer a per-pool field.
+    pub config: AccountRead,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -99,8 +124,11 @@ pub struct ResolvePoolRequest {
 pub struct SwapExactInQuoteRequest {
     pub token_in_id: String,
     pub token_out_id: String,
-    pub amount_in_raw: String,
+    pub amount_in: String,
     pub slippage_bps: u32,
+    /// AMM config account read — the swap fee is instance-wide (`AmmConfig::swap_fee_bps`),
+    /// no longer stored per pool, so the quote reads it here.
+    pub config: AccountRead,
     /// Pool account data (hex Borsh `PoolDefinition`). Empty / undecodable ⇒ the
     /// op returns the `no_pool` error.
     pub pool_data: String,
@@ -111,8 +139,11 @@ pub struct SwapExactInQuoteRequest {
 pub struct SwapExactOutQuoteRequest {
     pub token_in_id: String,
     pub token_out_id: String,
-    pub amount_out_raw: String,
+    pub amount_out: String,
     pub slippage_bps: u32,
+    /// AMM config account read — the swap fee is instance-wide (`AmmConfig::swap_fee_bps`),
+    /// no longer stored per pool, so the quote reads it here.
+    pub config: AccountRead,
     /// Pool account data (hex Borsh `PoolDefinition`). Empty / undecodable ⇒ the
     /// op returns the `no_pool` error.
     pub pool_data: String,
@@ -124,6 +155,9 @@ pub struct PoolIdRequest {
     pub amm_program_id: String,
     pub token_in_id: String,
     pub token_out_id: String,
+    /// AMM config account read — its id is the namespace root the pool PDA is derived under
+    /// (pools are namespaced by config since the namespacing change).
+    pub config: AccountRead,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -171,18 +205,18 @@ pub struct CreatePoolQuoteRequest {
     /// order). Required only in the price-only mode (no `amount_*_raw`), where it drives the
     /// minimum opening deposit; when amounts are supplied the op derives the price from them.
     #[serde(default)]
-    pub price_raw: Option<String>,
+    pub price: Option<String>,
     #[serde(default)]
-    pub amount_a_raw: Option<String>,
+    pub amount_a: Option<String>,
     #[serde(default)]
-    pub amount_b_raw: Option<String>,
+    pub amount_b: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePoolPlanRequest {
-    /// Resolved by the module from `AMM_PROGRAM_BIN` (like every id-deriving op) —
-    /// the FFI is stateless and can't read it itself.
+    /// Resolved by the module from the registry selection or `AMM_PROGRAM_ID` (like every
+    /// id-deriving op) — the FFI is stateless and can't read it itself.
     pub amm_program_id: String,
     /// AMM config account read — decoded by `derive_pair` for the `twap_oracle_program_id`
     /// the `current_tick` PDA depends on (same as the swap plan requests).
@@ -190,10 +224,9 @@ pub struct CreatePoolPlanRequest {
     pub token_a_id: String,
     pub token_b_id: String,
     #[serde(default)]
-    pub amount_a_raw: Option<String>,
+    pub amount_a: Option<String>,
     #[serde(default)]
-    pub amount_b_raw: Option<String>,
-    pub fee_bps: u32,
+    pub amount_b: Option<String>,
     pub deadline_ms: String,
     pub user_holding_a_id: String,
     pub user_holding_b_id: String,
@@ -208,32 +241,32 @@ pub struct CreatePoolPlanRequest {
 pub struct AddLiquidityQuoteRequest {
     pub token_a_id: String,
     pub token_b_id: String,
-    pub max_amount_a_raw: String,
-    pub max_amount_b_raw: String,
-    /// Slippage tolerance in basis points — the quote returns `minimumLpRaw`, the LP floor
-    /// the submit accepts (like the swap quotes take `slippageBps` → `minReceivedRaw`).
+    pub max_amount_a: String,
+    pub max_amount_b: String,
+    /// Slippage tolerance in basis points — the quote returns `minimumLp`, the LP floor
+    /// the submit accepts (like the swap quotes take `slippageBps` → `minReceived`).
     #[serde(default)]
     pub slippage_bps: u32,
     pub pool_data: String,
 }
 
 /// Builds the `AddLiquidity` submission — the add counterpart of `CreatePoolPlanRequest`.
-/// `min_lp_raw` is the caller's slippage floor on the LP minted (the guest's
+/// `min_lp` is the caller's slippage floor on the LP minted (the guest's
 /// `min_amount_liquidity`, applied at submit like the swap plans' `min_out`); `pool_data`
 /// supplies the stored vault / LP-definition ids the guest asserts against.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AddLiquidityPlanRequest {
-    /// Resolved by the module from `AMM_PROGRAM_BIN` (like every id-deriving op).
+    /// Resolved by the module from the registry selection or `AMM_PROGRAM_ID`.
     pub amm_program_id: String,
     /// AMM config account read — decoded by `derive_pair` for the `twap_oracle_program_id`
     /// the `current_tick` PDA depends on (same as the swap / create plan requests).
     pub config: AccountRead,
     pub token_a_id: String,
     pub token_b_id: String,
-    pub max_amount_a_raw: String,
-    pub max_amount_b_raw: String,
-    pub min_lp_raw: String,
+    pub max_amount_a: String,
+    pub max_amount_b: String,
+    pub min_lp: String,
     pub deadline_ms: String,
     pub user_holding_a_id: String,
     pub user_holding_b_id: String,
@@ -241,7 +274,7 @@ pub struct AddLiquidityPlanRequest {
     pub pool_data: String,
 }
 
-/// Prices burning `lp_amount_raw` of an existing pool's LP. `slippage_bps` sets the
+/// Prices burning `lp_amount` of an existing pool's LP. `slippage_bps` sets the
 /// `minimumAmount*Raw` floors the submit enforces (the guest requires both nonzero and
 /// `withdraw >= min`). `pool_data` is the hex Borsh `PoolDefinition` (empty ⇒ no pool).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -249,7 +282,7 @@ pub struct AddLiquidityPlanRequest {
 pub struct RemoveLiquidityQuoteRequest {
     pub token_a_id: String,
     pub token_b_id: String,
-    pub lp_amount_raw: String,
+    pub lp_amount: String,
     #[serde(default)]
     pub slippage_bps: u32,
     pub pool_data: String,
@@ -264,16 +297,16 @@ pub struct RemoveLiquidityQuoteRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoveLiquidityPlanRequest {
-    /// Resolved by the module from `AMM_PROGRAM_BIN` (like every id-deriving op).
+    /// Resolved by the module from the registry selection or `AMM_PROGRAM_ID`.
     pub amm_program_id: String,
     /// AMM config account read — decoded by `derive_pair` for the `twap_oracle_program_id`
     /// the `current_tick` PDA depends on (same as the swap / add plan requests).
     pub config: AccountRead,
     pub token_a_id: String,
     pub token_b_id: String,
-    pub lp_amount_raw: String,
-    pub min_amount_a_raw: String,
-    pub min_amount_b_raw: String,
+    pub lp_amount: String,
+    pub min_amount_a: String,
+    pub min_amount_b: String,
     pub deadline_ms: String,
     pub user_holding_a_id: String,
     pub user_holding_b_id: String,
@@ -288,7 +321,7 @@ pub struct RemoveLiquidityPlanRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncReservesPlanRequest {
-    /// Resolved by the module from `AMM_PROGRAM_BIN` (like every id-deriving op).
+    /// Resolved by the module from the registry selection or `AMM_PROGRAM_ID`.
     pub amm_program_id: String,
     /// AMM config account read — decoded by `derive_pair` for the `twap_oracle_program_id`
     /// the `current_tick` PDA depends on (same as the swap / liquidity plan requests).

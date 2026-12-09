@@ -1,9 +1,9 @@
 //! This crate contains core data structures and utilities for the AMM Program.
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use nssa_core::{
+use lee_core::{
     account::{AccountId, AccountWithMetadata, Data},
-    program::{PdaSeed, ProgramId},
+    program::PdaSeed,
 };
 use serde::{Deserialize, Serialize};
 use spel_framework_macros::account_type;
@@ -12,29 +12,69 @@ use spel_framework_macros::account_type;
 // unchanged for address compatibility.
 const LIQUIDITY_TOKEN_PDA_SEED: &[u8] = b"LIQUIDITY_TOKEN";
 const LP_LOCK_HOLDING_PDA_SEED: &[u8] = b"LP_LOCK_HOLDING";
+const PROTOCOL_FEE_HOLDING_PDA_SEED: &[u8] = b"PROTOCOL_FEE_HOLDING";
 
 /// AMM Program Instruction.
-#[derive(Serialize, Deserialize)]
+///
+/// Borsh is the instruction wire format LEZ reads, and deliberately the *only* encoding
+/// this type derives.
+///
+/// `#[lez_program]` generates its guest-side counterpart with serde derives alongside
+/// Borsh, "for IDL/tooling". Nothing uses them: `idl-gen` parses the guest source, the
+/// framework's runtime IDL path deserializes its own types, and `spel-cli` encodes Borsh
+/// straight from the IDL. Carrying them here would only mean a type that accepts either
+/// encoder, which is how the v0.2.5 port silently rotted every instruction-encoding site in
+/// `modules/*/ffi` -- `risc0_zkvm::serde::to_vec` kept compiling and kept producing bytes
+/// the runtime rejects. Without a serde impl that is a compile error instead.
+///
+/// Account-data types below keep serde; the FFI renders them as JSON. This applies to the
+/// instruction enum alone.
+///
+/// Borsh encodes the variant as a leading tag byte, so variants are append-only:
+/// inserting one shifts the encoding of every variant after it.
+#[derive(BorshSerialize, BorshDeserialize)]
 pub enum Instruction {
-    /// Initializes the AMM Program by creating its singleton configuration account.
+    /// Initializes a **namespaced** AMM instance by creating its configuration account.
     ///
-    /// The configuration account is a PDA derived from the constant `"CONFIG"` seed
-    /// (`compute_config_pda(self_program_id)`). It stores the program IDs the AMM issues chained
-    /// calls to (the Token Program and the TWAP oracle program), plus the admin `authority`
-    /// allowed to transfer admin control later via `UpdateConfig`. The Program must be initialized
-    /// via this instruction before any pool can be created or interacted with — the other
-    /// instructions read these program IDs from this account and reject calls when it does not
-    /// yet exist.
+    /// A single deployed AMM Program hosts many independent instances, each identified by a
+    /// namespace `(owner, nonce)`. The configuration account is a PDA derived from that namespace
+    /// (`compute_config_pda(self_program_id, owner, nonce)`), where `owner` is the account that
+    /// signs this instruction. Signing squat-proofs the namespace: nobody can initialize an
+    /// instance (and set its program IDs) under an account they do not control. The `nonce`
+    /// discriminates multiple instances under the same owner; the all-zero nonce is the owner's
+    /// default instance.
+    ///
+    /// The config stores the program IDs the AMM issues chained calls to (the Token Program and
+    /// the TWAP oracle program) — so each namespace can point at its own deployments — plus the
+    /// admin `authority` allowed to transfer admin control later via `UpdateConfig`. Every pool
+    /// and downstream PDA is derived from this config's account id, so instances are fully
+    /// isolated even for the same token pair. Rejects if the config already exists.
+    ///
+    /// The config also stores the instance-wide `swap_fee_bps` — the swap fee (in basis points)
+    /// every pool in this namespace charges. Fees are no longer per-pool: whoever initializes the
+    /// instance sets the fee here once, and every swap reads it from the config.
     ///
     /// Required accounts:
-    /// - AMM Config Account, uninitialized, derived as `compute_config_pda(self_program_id)`
+    /// - Owner Account — signs this instruction; its account id is the namespace owner.
+    /// - AMM Config Account, uninitialized, derived as `compute_config_pda(self_program_id,
+    ///   owner.account_id, nonce)`
     Initialize {
+        /// Namespace discriminator under `owner`. `[0; 32]` is the owner's default instance.
+        nonce: [u8; 32],
         /// Program ID of the Token Program the AMM will issue chained calls to.
-        token_program_id: ProgramId,
+        token_program_id: AccountId,
         /// Program ID of the TWAP oracle program the AMM will issue chained calls to.
-        twap_oracle_program_id: ProgramId,
+        twap_oracle_program_id: AccountId,
         /// Admin authority allowed to transfer admin control via `UpdateConfig`.
         authority: AccountId,
+        /// Instance-wide swap fee in basis points, applied to every swap in this namespace.
+        /// Must be below `FEE_BPS_DENOMINATOR` (100%).
+        swap_fee_bps: u128,
+        /// Protocol fee as a fraction of the swap fee, in basis points. `swap_fee *
+        /// protocol_fee_bps / FEE_BPS_DENOMINATOR` of each swap's input token goes to the
+        /// instance's protocol-fee holding; the rest accrues to LPs. Must be at most
+        /// `FEE_BPS_DENOMINATOR` (100% of the swap fee); `0` disables protocol fees.
+        protocol_fee_bps: u128,
     },
 
     /// Transfers the AMM Program's admin authority to a new account. Only the configured admin
@@ -123,7 +163,6 @@ pub enum Instruction {
     NewDefinition {
         token_a_amount: u128,
         token_b_amount: u128,
-        fees: u128,
         /// Unix timestamp (milliseconds) after which this transaction is invalid.
         deadline: u64,
     },
@@ -230,6 +269,24 @@ pub enum Instruction {
     ///   with the new spot price
     /// - Clock Account (the canonical 1-block LEZ clock)
     SyncReserves,
+
+    /// Withdraw accrued protocol fees for one token to a destination holding. Only the config's
+    /// admin `authority` may call this. Protocol fees accumulate in an instance-wide, AMM-owned
+    /// PDA holding per `(config, token)` (see [`compute_protocol_fee_pda`]); this moves `amount`
+    /// of them out under the protocol-fee PDA's authority.
+    ///
+    /// Required accounts:
+    /// - AMM Config Account (initialized) — its stored `authority` gates the call.
+    /// - Protocol-fee Holding, the source PDA derived as
+    ///   `compute_protocol_fee_pda(self_program_id, config.account_id, token_definition_id)`; its
+    ///   stored token definition selects the token being withdrawn.
+    /// - Destination Holding — an initialized Token Holding of the same token that receives the
+    ///   fees.
+    /// - Authority Account — must equal `config.authority` and be passed authorized (signed).
+    WithdrawProtocolFees {
+        /// Amount of protocol fees (base units of the holding's token) to move to the destination.
+        amount: u128,
+    },
 }
 
 pub const MINIMUM_LIQUIDITY: u128 = 1_000;
@@ -247,8 +304,6 @@ pub struct PoolDefinition {
     pub liquidity_pool_supply: u128,
     pub reserve_a: u128,
     pub reserve_b: u128,
-    /// Fee tier in basis points.
-    pub fees: u128,
 }
 
 pub const FEE_BPS_DENOMINATOR: u128 = 10_000;
@@ -280,6 +335,35 @@ pub fn assert_supported_fee_tier(fees: u128) {
         is_supported_fee_tier(fees),
         "Fee tier must be one of 1, 5, 30, or 100 basis points"
     );
+}
+
+/// Validates the instance-wide swap fee stored in [`AmmConfig`]. Any value below
+/// `FEE_BPS_DENOMINATOR` (100%) is allowed — a namespace sets its own fee at `Initialize`, no
+/// longer restricted to the fixed tiers. A fee at or above 100% would leave a trade with zero
+/// effective input (the fee multiplier saturates to 0), so it is rejected.
+pub fn assert_valid_swap_fee_bps(swap_fee_bps: u128) {
+    assert!(
+        swap_fee_bps < FEE_BPS_DENOMINATOR,
+        "Swap fee must be below FEE_BPS_DENOMINATOR (100%) basis points"
+    );
+}
+
+/// Validates the protocol fee stored in [`AmmConfig`]. It is a fraction OF the swap fee, so up to
+/// and including `FEE_BPS_DENOMINATOR` (100% of the swap fee → all fees to the protocol, none to
+/// LPs) is valid. `0` disables protocol fees.
+pub fn assert_valid_protocol_fee_bps(protocol_fee_bps: u128) {
+    assert!(
+        protocol_fee_bps <= FEE_BPS_DENOMINATOR,
+        "Protocol fee must be at most FEE_BPS_DENOMINATOR (100% of the swap fee) basis points"
+    );
+}
+
+/// The protocol's cut of a swap, in the input token's base units: `protocol_fee_bps` basis points
+/// of the `swap_fee` (the input the trader forfeited to the pool). Floored. The remainder of the
+/// swap fee accrues to LPs.
+#[must_use]
+pub fn protocol_fee_amount(swap_fee: u128, protocol_fee_bps: u128) -> u128 {
+    mul_div_floor(swap_fee, protocol_fee_bps, FEE_BPS_DENOMINATOR)
 }
 
 /// Computes a `Q64.64` spot price (`reserve_quote` per `reserve_base`) from raw pool reserves.
@@ -500,12 +584,24 @@ impl From<&PoolDefinition> for Data {
 #[account_type]
 #[derive(Clone, Default, Serialize, Deserialize, BorshSerialize, BorshDeserialize)]
 pub struct AmmConfig {
-    /// Program ID of the Token Program the AMM issues chained calls to.
-    pub token_program_id: ProgramId,
-    /// Program ID of the TWAP oracle program the AMM issues chained calls to.
-    pub twap_oracle_program_id: ProgramId,
+    /// Account address of the Token Program the AMM issues chained calls to.
+    ///
+    /// A program is identified by its deployed header account since LEZ v0.2.5, so this
+    /// is deployment configuration: it cannot be derived from the program's binary.
+    pub token_program_id: AccountId,
+    /// Account address of the TWAP oracle program the AMM issues chained calls to.
+    pub twap_oracle_program_id: AccountId,
     /// Admin authority allowed to transfer admin control via `UpdateConfig`.
     pub authority: AccountId,
+    /// Instance-wide swap fee in basis points, applied to every swap in this namespace.
+    /// Set at `Initialize`; always below `FEE_BPS_DENOMINATOR` (100%). Fees are not per-pool.
+    pub swap_fee_bps: u128,
+    /// Protocol fee as a fraction of the swap fee, in basis points (of `FEE_BPS_DENOMINATOR`).
+    /// On each swap, `swap_fee * protocol_fee_bps / FEE_BPS_DENOMINATOR` of the input token is
+    /// diverted from LPs to the instance's protocol-fee holding for that token; the remainder
+    /// accrues to LPs as before. Set at `Initialize`; at most `FEE_BPS_DENOMINATOR` (100% of the
+    /// swap fee). `0` disables protocol fees.
+    pub protocol_fee_bps: u128,
 }
 
 impl TryFrom<&Data> for AmmConfig {
@@ -526,41 +622,58 @@ impl From<&AmmConfig> for Data {
     }
 }
 
-// Stable seed marker for the singleton config PDA. The literal `"CONFIG"` bytes are hashed into
-// the 32-byte seed; this must stay unchanged for address compatibility.
+// Stable domain-separation marker for the config PDA. Hashed together with the namespace
+// `(owner, nonce)` into the 32-byte seed; must stay unchanged for address compatibility.
 const CONFIG_PDA_SEED: &[u8] = b"CONFIG";
 
-/// Derives the [`AccountId`] of the AMM Program's singleton config PDA.
+/// Derives the [`AccountId`] of a namespaced AMM instance's config PDA from its `(owner, nonce)`
+/// namespace. Each `(owner, nonce)` pair is an independent AMM instance.
 #[must_use]
-pub fn compute_config_pda(amm_program_id: ProgramId) -> AccountId {
-    AccountId::for_public_pda(&amm_program_id, &compute_config_pda_seed())
+pub fn compute_config_pda(
+    amm_program_id: AccountId,
+    owner: AccountId,
+    nonce: [u8; 32],
+) -> AccountId {
+    AccountId::for_public_pda(&amm_program_id, &compute_config_pda_seed(owner, nonce))
 }
 
-/// Derives the [`PdaSeed`] of the AMM Program's singleton config PDA from the `"CONFIG"` bytes.
+/// Derives the [`PdaSeed`] of a namespaced config PDA as `hash("CONFIG" || owner || nonce)`.
+/// The all-zero `nonce` yields the owner's default instance.
 #[must_use]
-pub fn compute_config_pda_seed() -> PdaSeed {
+pub fn compute_config_pda_seed(owner: AccountId, nonce: [u8; 32]) -> PdaSeed {
     use risc0_zkvm::sha::{Impl, Sha256};
 
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(CONFIG_PDA_SEED);
+    bytes.extend_from_slice(&owner.to_bytes());
+    bytes.extend_from_slice(&nonce);
+
     PdaSeed::new(
-        Impl::hash_bytes(CONFIG_PDA_SEED)
+        Impl::hash_bytes(&bytes)
             .as_bytes()
             .try_into()
             .expect("Hash output must be exactly 32 bytes long"),
     )
 }
 
+/// Derives the [`AccountId`] of a pool PDA. The pool is namespaced by `config_id` (the account id
+/// of the owning instance's config PDA), so the same token pair in different instances yields
+/// different, fully isolated pools.
 pub fn compute_pool_pda(
-    amm_program_id: ProgramId,
+    amm_program_id: AccountId,
+    config_id: AccountId,
     definition_token_a_id: AccountId,
     definition_token_b_id: AccountId,
 ) -> AccountId {
     AccountId::for_public_pda(
         &amm_program_id,
-        &compute_pool_pda_seed(definition_token_a_id, definition_token_b_id),
+        &compute_pool_pda_seed(config_id, definition_token_a_id, definition_token_b_id),
     )
 }
 
+/// Derives the [`PdaSeed`] of a pool PDA as `hash(config_id || sorted(token_a, token_b))`.
 pub fn compute_pool_pda_seed(
+    config_id: AccountId,
     definition_token_a_id: AccountId,
     definition_token_b_id: AccountId,
 ) -> PdaSeed {
@@ -575,10 +688,10 @@ pub fn compute_pool_pda_seed(
         std::cmp::Ordering::Equal => panic!("Definitions match"),
     };
 
-    let mut bytes = [0; 64];
-    let (token_1_bytes, token_2_bytes) = bytes.split_at_mut(32);
-    token_1_bytes.copy_from_slice(&token_1.to_bytes());
-    token_2_bytes.copy_from_slice(&token_2.to_bytes());
+    let mut bytes = [0; 96];
+    bytes[0..32].copy_from_slice(&config_id.to_bytes());
+    bytes[32..64].copy_from_slice(&token_1.to_bytes());
+    bytes[64..96].copy_from_slice(&token_2.to_bytes());
 
     PdaSeed::new(
         Impl::hash_bytes(&bytes)
@@ -589,7 +702,7 @@ pub fn compute_pool_pda_seed(
 }
 
 pub fn compute_vault_pda(
-    amm_program_id: ProgramId,
+    amm_program_id: AccountId,
     pool_id: AccountId,
     definition_token_id: AccountId,
 ) -> AccountId {
@@ -615,7 +728,46 @@ pub fn compute_vault_pda_seed(pool_id: AccountId, definition_token_id: AccountId
     )
 }
 
-pub fn compute_liquidity_token_pda(amm_program_id: ProgramId, pool_id: AccountId) -> AccountId {
+/// Account id of the instance-wide protocol-fee holding for `(config_id, token_definition_id)`.
+/// Protocol fees for a token accumulate here across every pool in the namespace; the holding is an
+/// AMM-owned PDA created lazily on the first protocol-fee transfer (like a vault) and spent under
+/// this seed by `WithdrawProtocolFees`.
+#[must_use]
+pub fn compute_protocol_fee_pda(
+    amm_program_id: AccountId,
+    config_id: AccountId,
+    definition_token_id: AccountId,
+) -> AccountId {
+    AccountId::for_public_pda(
+        &amm_program_id,
+        &compute_protocol_fee_pda_seed(config_id, definition_token_id),
+    )
+}
+
+/// Derives the [`PdaSeed`] of a protocol-fee holding as
+/// `hash(config_id || token_definition_id || "PROTOCOL_FEE_HOLDING")`. The domain tag keeps it
+/// disjoint from vault seeds, which hash `pool_id || token` without a tag.
+#[must_use]
+pub fn compute_protocol_fee_pda_seed(
+    config_id: AccountId,
+    definition_token_id: AccountId,
+) -> PdaSeed {
+    use risc0_zkvm::sha::{Impl, Sha256};
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&config_id.to_bytes());
+    bytes.extend_from_slice(&definition_token_id.to_bytes());
+    bytes.extend_from_slice(PROTOCOL_FEE_HOLDING_PDA_SEED);
+
+    PdaSeed::new(
+        Impl::hash_bytes(&bytes)
+            .as_bytes()
+            .try_into()
+            .expect("Hash output must be exactly 32 bytes long"),
+    )
+}
+
+pub fn compute_liquidity_token_pda(amm_program_id: AccountId, pool_id: AccountId) -> AccountId {
     AccountId::for_public_pda(&amm_program_id, &compute_liquidity_token_pda_seed(pool_id))
 }
 
@@ -634,7 +786,7 @@ pub fn compute_liquidity_token_pda_seed(pool_id: AccountId) -> PdaSeed {
     )
 }
 
-pub fn compute_lp_lock_holding_pda(amm_program_id: ProgramId, pool_id: AccountId) -> AccountId {
+pub fn compute_lp_lock_holding_pda(amm_program_id: AccountId, pool_id: AccountId) -> AccountId {
     AccountId::for_public_pda(&amm_program_id, &compute_lp_lock_holding_pda_seed(pool_id))
 }
 
@@ -874,7 +1026,8 @@ mod tests {
         // 1e20 * 2e20 = 2e40 overflows u128 (max ~3.4e38); the U256 intermediate keeps it exact.
         let a = 100_000_000_000_000_000_000u128; // 1e20
         let b = 200_000_000_000_000_000_000u128; // 2e20
-                                                 // floor(sqrt(2e40)) computed independently in U256.
+                                                 // floor(sqrt(2e40)) computed independently in
+                                                 // U256.
         let expected = {
             use alloy_primitives::U256;
             let product = U256::from(a).checked_mul(U256::from(b)).unwrap();
@@ -883,5 +1036,67 @@ mod tests {
         assert_eq!(isqrt_product(a, b), expected);
         // Sanity: floor(sqrt(2e40)) = floor(1.4142...e20) = 141421356237309504880.
         assert_eq!(isqrt_product(a, b), 141_421_356_237_309_504_880);
+    }
+
+    #[test]
+    fn protocol_fee_amount_is_a_floored_fraction_of_the_swap_fee() {
+        // 50% of a swap fee of 7 -> floor(3.5) = 3.
+        assert_eq!(protocol_fee_amount(7, 5_000), 3);
+        // 100% of the swap fee takes all of it; 0% takes none.
+        assert_eq!(protocol_fee_amount(7, FEE_BPS_DENOMINATOR), 7);
+        assert_eq!(protocol_fee_amount(7, 0), 0);
+        // No swap fee -> nothing to divert, whatever the bps.
+        assert_eq!(protocol_fee_amount(0, 5_000), 0);
+        // Sub-unit cut floors to zero (swap_fee * bps < denominator): 1 * 5000 / 10000 = 0.
+        assert_eq!(protocol_fee_amount(1, 5_000), 0);
+        // The cut never exceeds the swap fee it is taken from.
+        for (fee, bps) in [(123u128, 9_999u128), (1, FEE_BPS_DENOMINATOR), (10_000, 1)] {
+            assert!(protocol_fee_amount(fee, bps) <= fee);
+        }
+    }
+
+    #[test]
+    fn assert_valid_protocol_fee_bps_allows_up_to_and_including_100_percent() {
+        // 0 (disabled) and every value up to exactly FEE_BPS_DENOMINATOR (100% of the swap fee)
+        // are valid — unlike the swap fee, the boundary itself is allowed.
+        assert_valid_protocol_fee_bps(0);
+        assert_valid_protocol_fee_bps(FEE_BPS_DENOMINATOR);
+    }
+
+    #[test]
+    #[should_panic(expected = "Protocol fee must be at most")]
+    fn assert_valid_protocol_fee_bps_rejects_above_100_percent() {
+        assert_valid_protocol_fee_bps(FEE_BPS_DENOMINATOR + 1);
+    }
+
+    #[test]
+    fn protocol_fee_pda_is_deterministic_and_domain_separated() {
+        const AMM: AccountId = AccountId::new([9; 32]);
+        let config = AccountId::new([1; 32]);
+        let token = AccountId::new([2; 32]);
+        let other_config = AccountId::new([3; 32]);
+        let other_token = AccountId::new([4; 32]);
+
+        // Deterministic for the same (amm, config, token).
+        assert_eq!(
+            compute_protocol_fee_pda(AMM, config, token),
+            compute_protocol_fee_pda(AMM, config, token)
+        );
+        // Distinct per namespace and per token, so fees never collide across instances/tokens.
+        assert_ne!(
+            compute_protocol_fee_pda(AMM, config, token),
+            compute_protocol_fee_pda(AMM, other_config, token)
+        );
+        assert_ne!(
+            compute_protocol_fee_pda(AMM, config, token),
+            compute_protocol_fee_pda(AMM, config, other_token)
+        );
+
+        // Domain separation from vaults: even if a pool id happened to equal the config id and
+        // shared the token, the distinct seed tag keeps the protocol holding off the vault address.
+        assert_ne!(
+            compute_protocol_fee_pda_seed(config, token),
+            compute_vault_pda_seed(config, token)
+        );
     }
 }

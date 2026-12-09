@@ -6,12 +6,12 @@ all artifacts are needed.
 
 | Family | Assets |
 | --- | ---: |
-| RISC Zero compatibility binaries and IDLs | 10 |
+| RISC Zero compatibility binaries and IDLs | 12 |
 | All-program RISC Zero kit | 1 |
 | AMM/Token Logos API + UI packages | 4 |
 | AMM/Token standalone applications | 4 |
 | `network.json`, `LICENSE`, aggregate, manifest, checksums | 5 |
-| **Total** | **24** |
+| **Total** | **26** |
 
 Host labels map to build systems as follows:
 
@@ -35,9 +35,9 @@ config/network.json
 ```
 
 The reference binary and IDL do not select a network or deployment. Current
-applications keep their explicit configuration contracts: AMM requires the
-deployed program binary and a user-owned token list; Token accepts an explicit
-program ID or binary. Copy the AMM example files before filling in account
+applications keep their explicit configuration contracts: AMM reads the program and config IDs from its registry or explicit local
+settings. Token requires the deployed header account address and can verify an
+optional binary against the deployed bytecode. Copy the AMM example files before filling in account
 addresses. Release automation never packages wallet credentials, holdings, or
 user pool data.
 

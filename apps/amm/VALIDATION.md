@@ -5,6 +5,11 @@ syntax, and the complete module build.
 
 ## Commands
 
+`make test-apps` runs the wallet, AMM and token C++ and QML tests without
+building the app (set `LOGOS_DESIGN_SYSTEM` to a built design system to skip
+building it). The commands below also cover the Rust client and the full
+module build.
+
 Run from the repository root:
 
 ```bash
@@ -40,8 +45,8 @@ transaction ID is displayed.
 ## Acceptance Checklist
 
 - Context exposes Wallet-Scoped Holdings and configured token definitions.
-- Unsupported fee tiers are disabled and explain why.
-- Active pool fee tier is fixed to the stored pool fee.
+- No fee selection in the form — the swap fee is instance-wide (set at
+  `initialize`, stored in the AMM config) and applies to every pool.
 - Missing pool flow accepts an editable `X Token A = Y Token B` ratio and
   scales either deposit from the minimum that mints more than
   `MINIMUM_LIQUIDITY`.

@@ -8,13 +8,18 @@ See the [Logos QML UI App Tutorial](https://github.com/logos-co/logos-tutorial/b
 
 This app is a `ui_qml` module with a hand-written C++ backend
 (`src/AmmUiBackend.*`, plugin in `src/AmmUiPlugin.*`) that depends on the core
-**`logos_execution_zone`** wallet module. The backend calls the core module's
-wallet FFI through `m_logos->logos_execution_zone.*` and exposes an async QtRO
+**`lez_core`** wallet module. The backend calls the core module's
+wallet FFI through `m_logos->lez_core.*` and exposes an async QtRO
 surface (`src/AmmUiBackend.rep`) plus an account list model to the QML view.
 
 **Onboarding is non-invasive.** The app opens straight to the Trade screen; the
-navbar shows **Connect** (opens a password-only modal) or **Connected** + the
-account selector. There is no path picking — the wallet uses LEZ's canonical
+navbar shows **Connect** or **Connected** + the account selector. **Connect**
+opens an existing wallet, or adopts the shared wallet, without a password prompt.
+If no wallet exists, it opens the wallet-creation dialog, which asks for a
+password and confirmation, then displays the recovery phrase while the new
+wallet syncs. Until the first sync finishes, the navbar shows its progress and
+transaction submission stays blocked. There is no path
+picking — the wallet uses LEZ's canonical
 home, `~/.lee/wallet/` (override with `LEE_WALLET_HOME_DIR`, the same var LEZ
 honors), and its config (`wallet_config.json`) self-initializes.
 
@@ -22,13 +27,28 @@ Account/keystore sharing follows the runtime:
 
 - **Standalone** (`nix run .#amm-ui`): own core-module instance, but the canonical
   `~/.lee/wallet` keystore is shared with the LEZ wallet UI and any other LEZ
-  app on the machine. A previously-created wallet auto-opens on launch.
+  app on the machine. A previously-created wallet auto-opens on launch unless
+  this app was explicitly disconnected.
 - **Inside Basecamp**: the core wallet module is a single shared instance, so on
-  startup the backend **adopts** the already-open wallet (see
-  `openOrAdoptWallet()`), surfacing **shared** accounts across apps.
+  startup the backend **adopts** the already-open wallet through
+  `LogosWalletProvider::connectAsync()`, surfacing **shared** accounts across apps.
+  The same app-local disconnected preference applies.
+
+**Disconnect** clears this app's account list, blocks its transaction submission
+paths, and skips automatic connection on subsequent launches until **Connect**
+is used. Cancelling the first sync does the same. It leaves the shared wallet
+open for other apps; it does not lock the
+wallet or erase its signing keys. Reconnecting requires no password. The current
+`lez_core` API exposes neither a password-taking `open` nor a wallet lock/close
+operation.
+
+The pinned wallet backend currently ignores the creation password and stores
+wallet keys in unencrypted JSON (see its [storage implementation](https://github.com/logos-blockchain/logos-execution-zone/blob/d8596eb734bf9c9ce801afb92df06098a2eb098a/lez/wallet/src/storage.rs#L32-L85)).
+The password field therefore provides no encryption or unlock protection. Protect
+access to the wallet home with operating-system file permissions.
 
 > Follow-up: the app reconstructs the wallet paths itself because the
-> `logos_execution_zone` module only exposes path-taking `create_new`/`open`.
+> `lez_core` module only exposes path-taking `create_new`/`open`.
 > LEZ's wallet FFI now provides path-free variants (`wallet_ffi_create_new_default`,
 > `wallet_ffi_open_default`, plus `wallet_ffi_default_config_path` /
 > `_storage_path` / `wallet_ffi_wallet_exists_default`). Once the module surfaces
@@ -70,7 +90,7 @@ default.)
 ## Running inside Logos Basecamp
 
 This app is a UI plugin that depends on the **core wallet module**
-`logos_execution_zone` (see the Wallet / chain integration section above). Both
+`lez_core` (see the Wallet / chain integration section above). Both
 have to be installed into Basecamp — the UI plugin alone will show the AMM tab
 but fail to open it with `Failed to load core dependencies for amm_ui`.
 
@@ -136,55 +156,96 @@ core module from `result-core/` and the UI plugin from `result-lgx/`:
 4. Choose the core module `.lgx` from `result-core/`, then the UI plugin `.lgx`
    from `result-lgx/`
 
-To actually use the on-chain views (**Swap** and **Liquidity**) you must also
-set `AMM_PROGRAM_BIN` and `TOKENS_CONFIG` (both explained below). Both views read
-the same two — the AMM program id is derived from `AMM_PROGRAM_BIN`, the token
-set from `TOKENS_CONFIG`, and the sequencer from the wallet config. Run this
-**from the repo root** — use absolute paths (`$(pwd)/…`), because `nix run` may
-not preserve the working directory, so relative paths won't resolve:
+The **Swap** and **Liquidity** views use the registry snapshot described below.
+A registry can supply tokens, pools and the selected network's AMM program and
+config ids. Without one, set `AMM_PROGRAM_ID`, `AMM_CONFIG_ID` and
+`TOKENS_CONFIG`; the sequencer comes from the wallet config. Run this **from the
+repo root** — use absolute paths (`$(pwd)/…`), because `nix run` may not
+preserve the working directory, so relative paths won't resolve:
 
 ```bash
-AMM_PROGRAM_BIN=$(pwd)/programs/amm/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/amm.bin \
+AMM_PROGRAM_ID=<deployed-amm-program-id> \
+AMM_CONFIG_ID=<amm-config-id> \
 TOKENS_CONFIG=$(pwd)/apps/amm/amm-tokens.json \
 nix run .#amm-ui
 ```
 
-Without `AMM_PROGRAM_BIN` the Swap and Liquidity views stay disabled; without
-`TOKENS_CONFIG` the token picker is empty. Each is detailed below.
+Without a program id (from a registry or `AMM_PROGRAM_ID`) the Swap and
+Liquidity views stay disabled; without a token source the token picker is
+empty. Each is detailed below.
 
-### AMM program binary (required for swaps and liquidity)
+### Registry sources and metadata
+
+`tokenList()` and `poolList()` return the latest `RegistryLoader` snapshot;
+calling either slot performs no file, network or chain read. On refresh, the
+loader chooses sources in this order:
+
+1. If either `TOKENS_CONFIG` or `AMM_POOLS_CONFIG` is nonempty, both lists use
+   local JSON files. An unset, unreadable or invalid file produces an empty
+   corresponding list. Local mode never falls back to a registry URL, and its
+   lists carry no program or config ids.
+2. Otherwise, a nonempty `AMM_REGISTRY_URL` overrides the registry URL saved in
+   **Settings**. There is no built-in default URL.
+3. With no local source and no URL, both lists are empty (`none`).
+
+`TOKENS_CONFIG`, `AMM_POOLS_CONFIG`, `AMM_REGISTRY_URL` and `AMM_NETWORK` are
+read once when the app starts; changing them later has no effect until a
+restart. The local files themselves are re-read on every registry refresh.
+
+A URL supplies a multi-network JSON object with `networks`, `tokens` and `pools`
+arrays. The selected network filters the tokens and pools; selection prefers
+an explicit user pick, then a declared `AMM_NETWORK`, then the first declared
+network. The loader also adopts that network's `programIds.amm` and
+`ammConfigId` values for module calls.
+
+While fetching, an existing snapshot remains visible, even after changing the
+URL. Only when both current lists are empty does the loader first try
+`amm-registry-cache.json` in its app-data directory; the stored URL must match
+the requested URL. A successful fetch publishes a `remote` snapshot and writes
+the cache with the reply URL. The `cache` label means local disk storage of a
+prior registry document. Network errors or non-object JSON keep the existing
+snapshot; a JSON object without a usable network publishes empty lists.
+`registryRevision` changes when a snapshot is published, so views can fetch the
+lists again. Settings shows the source and any fetch error.
+
+Token names, symbols and pool labels are source-provided metadata. The loader
+verifies no registry signature and does not check those labels or token/pool
+identities against chain state. Cache storage adds no authenticity guarantee;
+display labels alone do not establish which asset an account represents.
+
+### AMM program id (without a registry)
 
 To execute a swap, the app must submit a transaction against the **exact AMM
-program you deployed** (its ELF determines the program id, and therefore every
-pool/vault/config PDA and the transaction's target). The app therefore needs the
-deployed `amm.bin` bytes at runtime — it does **not** derive them from the wallet
-module (whose embedded AMM program may differ from your deployment).
+program you deployed**: its address determines every pool/vault/config PDA and
+the transaction's target. Since LEZ v0.2.5 that address is the account its
+`program_loader` header was deployed to, chosen at deploy time — it can't be
+derived from `amm.bin` (a binary yields only its ImageID).
 
-Point the app at your deployed binary with the `AMM_PROGRAM_BIN` environment
-variable (absolute path):
+A registry network supplies it. Without one, set `AMM_PROGRAM_ID` to the
+deployed header account id (base58 or hex), together with `AMM_CONFIG_ID` for
+the AMM instance:
 
 ```bash
-AMM_PROGRAM_BIN=/abs/path/to/amm.bin nix run .#amm-ui
+AMM_PROGRAM_ID=<deployed-amm-program-id> AMM_CONFIG_ID=<amm-config-id> nix run .#amm-ui
 ```
 
-This is the same `amm.bin` you deployed via the testnet runbook
-(`programs/amm/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/amm.bin`).
-The app reads it, derives the AMM program id (the binary's RISC Zero Image ID,
-via `amm_ffi`'s `program_id` op), and reads the on-chain AMM config account to
-discover the TWAP oracle program id for the pool's current-tick PDA. If `AMM_PROGRAM_BIN` is unset or unreadable, the
-Swap view stays disabled (no pool can be resolved).
+`apps/amm/tests/testnet/setup-amm-testnet.sh` prints both after deploying. The
+app reads the on-chain AMM config account to discover the TWAP oracle program
+id for the pool's current-tick PDA. Without a program id the Swap view stays
+disabled (no pool can be resolved).
 
-> **Golden rule (from the runbook):** recompiling the AMM changes its program id
-> and *every* derived PDA. After any redeploy, point `AMM_PROGRAM_BIN` at the new
-> `amm.bin` — never mix a stale binary with a fresh deployment.
+> **Golden rule:** a redeploy creates a new header account, so a new program id
+> and *every* derived PDA. After any redeploy, update `AMM_PROGRAM_ID` (and
+> `AMM_CONFIG_ID`) — never point the app at a stale deployment.
 
-### Token list config (required for the Swap token picker)
+### Token list config (local-file setup)
 
-The Swap view's token picker is config-driven: it doesn't derive tokens from
-chain state, it reads a flat JSON list from the `TOKENS_CONFIG` environment
-variable (absolute path). Each entry needs, at minimum, the token's
-`definitionId` and **your own** `holding` account address for that token (the
-account the wallet will sign transfers from/to for that token):
+In local mode, the Swap token picker uses the flat JSON array at `TOKENS_CONFIG`
+(absolute path). Each entry needs a nonempty `definitionId`. The source can also
+supply `symbol`, `name`, `holding` and `decimals`; none of them is checked
+against chain state. A holding, when supplied, should be **your own** account
+for that token. Shared registries omit per-wallet holdings; the app resolves
+them from the connected wallet:
 
 ```json
 [
@@ -206,17 +267,21 @@ cp apps/amm/amm-tokens.json.example apps/amm/amm-tokens.json   # then replace th
 
 `amm-tokens.json` is git-ignored so your own accounts never get committed.
 
-If `TOKENS_CONFIG` is unset, unreadable, or not a valid JSON array, the token
-picker stays empty (a `qWarning` naming the exact cause is logged to stderr; no
-swap can be started). `definitionId`/`holding` may be given as base58 (as the
-wallet/runbook display them) or hex — the app normalizes both to hex.
+In local mode, an unset, unreadable or invalid `TOKENS_CONFIG` yields an empty
+token list. `definitionId`/`holding` may be given as base58 (as the
+wallet/runbook display them) or hex; the module normalizes ids when used.
 
-### Known-pools config (optional, for the Pools list)
+### Known-pools config (local-file setup)
 
-The Pools view is config-driven the same way: it reads a flat JSON list from the
-`AMM_POOLS_CONFIG` environment variable (absolute path) and renders one row per
-entry. `tokenA`/`tokenB` are the display symbols and `feeBps` the fee tier;
+In local mode, the Pools view uses the flat JSON array at `AMM_POOLS_CONFIG`
+(absolute path) and renders one row per entry. Remote and cached registries
+provide the same entry shape after filtering to the active network.
+`tokenA`/`tokenB` are the display symbols;
 `poolId`/`tokenADefinitionId`/`tokenBDefinitionId` identify the pool on-chain.
+The swap fee is not a pool field — it is instance-wide (`AmmConfig.swapFeeBps`),
+read from the config. (An instance may also set a `protocolFeeBps` — a cut of the
+swap fee routed to the protocol; it is an admin/instance concern and is not
+surfaced in the UI. See [AMM protocol fees](../../docs/amm-protocol-fees.md).)
 Adding more pairs is purely a config edit — no app change:
 
 ```json
@@ -224,7 +289,6 @@ Adding more pairs is purely a config edit — no app change:
   {
     "tokenA": "TKA",
     "tokenB": "TKB",
-    "feeBps": 1,
     "poolId": "9qbX…",
     "tokenADefinitionId": "4T69…",
     "tokenBDefinitionId": "7Zc2…"
@@ -238,18 +302,39 @@ Copy the checked-in template to start (`amm-pools.json` is git-ignored):
 cp apps/amm/amm-pools.json.example apps/amm/amm-pools.json   # then replace the REPLACE_… placeholders
 ```
 
-If `AMM_POOLS_CONFIG` is unset, unreadable, or not a valid JSON array, the Pools
-list shows its empty state. Entries missing `tokenA`, `tokenB`, or a numeric
-`feeBps` are skipped individually. The AMM testnet setup script writes this file
-for the pool(s) it seeds (see below).
+In local mode, an unset, unreadable or invalid `AMM_POOLS_CONFIG` yields an
+empty pool list. Entries missing `tokenA` or `tokenB` are skipped
+individually. The AMM testnet setup script writes this file for the pool(s) it
+seeds (see below).
 
-Clicking a row opens the pool detail view, which reads the live pool through
-`resolvePoolAccount` and shows the reserve split, spot price, fee tier, LP
+The **Pool** tab in the nav bar is a dropdown with two entries. *Create pool*
+opens the new-position / add-liquidity form. *View positions* lists the wallet's
+liquidity positions: the program has no "list my positions" read and an LP
+definition id cannot be reversed back to its pool, so the app resolves every
+pool in the current snapshot and matches each pool's `lpDefinitionId` against
+the wallet's token holdings. A pool absent from the snapshot therefore cannot
+appear, however many LP tokens the wallet holds for it. Each row shows the pair,
+the instance swap fee, the wallet's claim on both reserves (`reserve × lpBalance / lpSupply`,
+floored like the program's own payout), and its share of the pool. The list
+needs an open wallet.
+
+On the pool detail view, the secondary action reads *Add liquidity* until the
+wallet holds LP tokens for that pool; then it becomes *Manage position*, whose
+hover dropdown offers both *Add liquidity* and *Remove liquidity*. Removing
+opens a sheet with the usual percentage presets and a slider, previews the two
+withdrawals through `removeLiquidityQuote`, and submits through
+`removeLiquidity` with the previewed amounts as the slippage floors. Note that
+every add mints into a *fresh* LP holding, so a wallet that has added twice
+holds two LP accounts for one pool; a burn names a single account, so the sheet
+draws on the largest and says so when the position spans more than one.
+
+Clicking a row in the Pools list opens the pool detail view, which reads the live pool through
+`resolvePoolAccount` and shows the reserve split, spot price, the instance swap fee, LP
 supply, an estimate of the fees accrued into the reserves, and the pool's
 account ids. Its **Swap** and **Add liquidity** buttons switch tabs with the
 pair preselected. Both the detail view and the preselection need
 `tokenADefinitionId`/`tokenBDefinitionId` on the entry, and the ids must match
-the ones in `TOKENS_CONFIG` (Swap) and in the token selector's resolved list
+the ones in the registry token snapshot (Swap) and in the token selector's resolved list
 (Add liquidity); an entry without them still lists, but its detail view can only
 report that the ids are missing. Volume and transaction history are not shown —
 the AMM program stores no history to read them from.
@@ -257,7 +342,8 @@ the AMM program stores no history to read them from.
 Full command with the variables set (absolute paths, from the repo root):
 
 ```bash
-AMM_PROGRAM_BIN=$(pwd)/programs/amm/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/amm.bin \
+AMM_PROGRAM_ID=<deployed-amm-program-id> \
+AMM_CONFIG_ID=<amm-config-id> \
 TOKENS_CONFIG=$(pwd)/apps/amm/amm-tokens.json \
 AMM_POOLS_CONFIG=$(pwd)/apps/amm/amm-pools.json \
 nix run .#amm-ui
@@ -275,7 +361,7 @@ app through a QML inspector: each test connects to the inspector's TCP server,
 finds elements, clicks them, and asserts on the resulting state. `swap.mjs`
 selects two tokens, enters a sell amount, submits a swap end-to-end, and then
 verifies the pool reserves actually changed on-chain (read back from the
-sequencer via the app's `resolvePool`).
+sequencer via the app's `resolvePoolAccount`).
 
 > **For the fully isolated, script-driven test flow** (a dedicated wallet from a
 > fixed mnemonic + auto-created pool + isolated token config, touching nothing in
@@ -294,8 +380,8 @@ Run everything **from the repository root** (the `apps/amm` flake can't resolve
 **Prerequisites** for the swap test to complete:
 
 - a token list with ≥2 tokens — copy `apps/amm/amm-tokens.json.example` to
-  `apps/amm/amm-tokens.json` and fill it in (see [Token list config](#token-list-config-required-for-the-swap-token-picker)),
-- the AMM program binary (see [AMM program binary](#amm-program-binary-required-for-swaps)),
+  `apps/amm/amm-tokens.json` and fill it in (see [Token list config](#token-list-config-local-file-setup)),
+- the AMM program and config ids (see [AMM program id](#amm-program-id-without-a-registry)),
 - a running sequencer with a pool + liquidity for that token pair, and an open
   wallet — otherwise the swap resolves to "No pool / no liquidity" and can't submit.
 
@@ -310,7 +396,8 @@ nix build .#test-framework -o apps/amm/result-mcp
 #    listens on localhost:3768. Absolute paths ($(pwd)/…) because nix run may
 #    not preserve the working directory.
 AMM_DEBUG=1 \
-  AMM_PROGRAM_BIN=$(pwd)/programs/amm/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/amm.bin \
+  AMM_PROGRAM_ID=<deployed-amm-program-id> \
+  AMM_CONFIG_ID=<amm-config-id> \
   TOKENS_CONFIG=$(pwd)/apps/amm/amm-tokens.json \
   nix run .#amm-ui
 

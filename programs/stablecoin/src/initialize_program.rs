@@ -6,35 +6,23 @@
 //! millisecond timestamp from a clock account (see `clock_core`).
 
 use clock_core::{ClockAccountData, CLOCK_01_PROGRAM_ACCOUNT_ID};
-use nssa_core::{
-    account::{Account, AccountId, AccountWithMetadata, Data},
-    program::{AccountPostState, ChainedCall, Claim, ProgramId},
+use lee_core::{
+    account::{Account, AccountId, AccountWithMetadata, BalanceDiff, Data},
+    program::{AccountStateDiff, ChainedCall},
 };
 use stablecoin_core::{
-    compute_protocol_parameters_pda, compute_protocol_parameters_pda_seed,
-    compute_redemption_price_state_pda, compute_redemption_price_state_pda_seed,
-    compute_stability_fee_accumulator_pda, compute_stability_fee_accumulator_pda_seed,
-    compute_stablecoin_definition_pda, compute_stablecoin_definition_pda_seed,
-    compute_stablecoin_master_holding_pda, compute_stablecoin_master_holding_pda_seed,
-    math::FIXED_POINT_ONE, ProtocolParameters, RedemptionPriceState, StabilityFeeAccumulator,
+    compute_protocol_parameters_pda, compute_redemption_price_state_pda,
+    compute_stability_fee_accumulator_pda, compute_stablecoin_definition_pda,
+    compute_stablecoin_definition_pda_seed, compute_stablecoin_master_holding_pda,
+    compute_stablecoin_master_holding_pda_seed, math::FIXED_POINT_ONE, ProtocolParameters,
+    RedemptionPriceState, StabilityFeeAccumulator,
 };
 use token_core::TokenDefinition;
 use twap_oracle_core::OraclePriceAccount;
 
-// --- Sane-band constants per spec §8 -----------------------------------------
+// --- Unpacked initialization parameters --------------------------------------
 
-const MAX_STABILITY_FEE_PER_MILLISECOND: u128 = FIXED_POINT_ONE * 2;
-const MIN_COLLATERALIZATION_RATIO: u128 = FIXED_POINT_ONE * 110 / 100; // 1.1x
-const MAX_COLLATERALIZATION_RATIO: u128 = FIXED_POINT_ONE * 10;
-// Gain magnitude caps (spec §8; placeholders pending the §15 tuning pass):
-// |Kp| <= FIXED_POINT_ONE * 10^3, |Ki| <= FIXED_POINT_ONE.
-const MAX_PROPORTIONAL_GAIN_MAGNITUDE: u128 = FIXED_POINT_ONE * 1_000;
-const MAX_INTEGRAL_GAIN_MAGNITUDE: u128 = FIXED_POINT_ONE;
-const MAX_TIMING_MILLISECONDS: u64 = 86_400_000; // 1 day
-
-// --- Unpacked numerical parameters -------------------------------------------
-
-/// Numerical parameters for [`initialize_program`]. Bundled to keep the host
+/// Initialization parameters for [`initialize_program`]. Bundled to keep the host
 /// function's argument count manageable; this is a parameter bag, not state.
 #[derive(Debug)]
 pub struct InitializeProgramParams<'a> {
@@ -47,6 +35,12 @@ pub struct InitializeProgramParams<'a> {
     pub maximum_oracle_price_age_milliseconds: u64,
     pub initial_redemption_price: u128,
     pub stablecoin_name: &'a str,
+    pub initial_admin_account_id: AccountId,
+    /// Explicit raw stablecoin atomic-unit floor; must be positive.
+    pub minimum_debt_amount: u128,
+    /// Explicit raw atomic-unit borrowing ceiling; must be at least the floor.
+    pub debt_ceiling: u128,
+    pub market_price_oracle_program_id: AccountId,
 }
 
 // --- Host function ----------------------------------------------------------
@@ -61,7 +55,7 @@ pub struct InitializeProgramParams<'a> {
     reason = "the nine account inputs + program id + parameter bag mirror the on-chain instruction ABI; collapsing them further would obscure it"
 )]
 pub fn initialize_program(
-    admin: AccountWithMetadata,
+    deployment_authority: AccountWithMetadata,
     protocol_parameters: AccountWithMetadata,
     stability_fee_accumulator: AccountWithMetadata,
     redemption_price_state: AccountWithMetadata,
@@ -70,11 +64,23 @@ pub fn initialize_program(
     collateral_definition: AccountWithMetadata,
     market_price_oracle: AccountWithMetadata,
     clock: AccountWithMetadata,
-    stablecoin_program_id: ProgramId,
+    stablecoin_program_id: AccountId,
     params: InitializeProgramParams<'_>,
-) -> (Vec<AccountPostState>, Vec<ChainedCall>) {
+) -> (Vec<AccountStateDiff>, Vec<ChainedCall>) {
     // 1. Authorization
-    assert!(admin.is_authorized, "Admin authorization is missing");
+    assert!(
+        deployment_authority.is_authorized,
+        "Deployment authority authorization is missing"
+    );
+    assert_eq!(
+        deployment_authority.account_id, stablecoin_program_id,
+        "Deployment authority must be the executing program header"
+    );
+    assert_ne!(
+        params.market_price_oracle_program_id,
+        AccountId::default(),
+        "Market price oracle program must not be the default owner"
+    );
 
     // 2. Target PDAs must be uninitialized
     assert_eq!(
@@ -155,81 +161,79 @@ pub fn initialize_program(
         "Collateral definition must be Fungible"
     );
 
-    // 6. Market price oracle must be initialized + base/quote match
-    assert_ne!(
-        market_price_oracle.account,
-        Account::default(),
-        "Market price oracle account must be initialized"
-    );
-    let oracle = OraclePriceAccount::try_from(&market_price_oracle.account.data)
-        .expect("Market price oracle must decode as OraclePriceAccount");
-    assert_eq!(
-        oracle.base_asset, stablecoin_definition.account_id,
-        "Oracle base_asset must equal the stablecoin definition's account_id"
-    );
-    assert_eq!(
-        oracle.quote_asset, collateral_definition.account_id,
-        "Oracle quote_asset must equal the collateral definition's account_id"
-    );
-
-    // 7. Numerical param bounds (spec §8)
-    assert!(
-        params.initial_stability_fee_per_millisecond >= FIXED_POINT_ONE,
-        "initial_stability_fee_per_millisecond below FIXED_POINT_ONE"
-    );
-    assert!(
-        params.initial_stability_fee_per_millisecond <= MAX_STABILITY_FEE_PER_MILLISECOND,
-        "initial_stability_fee_per_millisecond above sane upper bound"
-    );
-    assert!(
-        params.initial_minimum_collateralization_ratio >= MIN_COLLATERALIZATION_RATIO,
-        "initial_minimum_collateralization_ratio below 1.1x"
-    );
-    assert!(
-        params.initial_minimum_collateralization_ratio <= MAX_COLLATERALIZATION_RATIO,
-        "initial_minimum_collateralization_ratio above 10x"
-    );
-    assert!(
-        params.initial_controller_proportional_gain.unsigned_abs()
-            <= MAX_PROPORTIONAL_GAIN_MAGNITUDE,
-        "controller_proportional_gain out of band"
-    );
-    assert!(
-        params.initial_controller_integral_gain.unsigned_abs() <= MAX_INTEGRAL_GAIN_MAGNITUDE,
-        "controller_integral_gain out of band"
-    );
-    for &(milliseconds, label) in &[
-        (
-            params.minimum_milliseconds_between_rate_updates,
-            "minimum_milliseconds_between_rate_updates",
-        ),
-        (
-            params.maximum_oracle_price_age_milliseconds,
-            "maximum_oracle_price_age_milliseconds",
-        ),
-    ] {
-        assert!(milliseconds >= 1, "{label} below minimum 1ms");
-        assert!(
-            milliseconds <= MAX_TIMING_MILLISECONDS,
-            "{label} above maximum 86_400_000ms"
+    // 6. Market price oracle: bound by address. It may not exist yet — as RAI
+    // deploys its rate setter against a TWAP feed that is not valid yet, the
+    // admin can bind the address of an oracle that will only exist once the
+    // stablecoin trades (spec §3.2). Until then the controller does not run.
+    // An oracle that already exists must quote the stablecoin in collateral.
+    if market_price_oracle.account != Account::default() {
+        assert_eq!(
+            market_price_oracle.account.program_owner, params.market_price_oracle_program_id,
+            "Market price oracle program owner does not match"
+        );
+        let oracle = OraclePriceAccount::try_from(&market_price_oracle.account.data)
+            .expect("Market price oracle must decode as OraclePriceAccount");
+        assert_eq!(
+            oracle.base_asset, stablecoin_definition.account_id,
+            "Oracle base_asset must equal the stablecoin definition's account_id"
+        );
+        assert_eq!(
+            oracle.quote_asset, collateral_definition.account_id,
+            "Oracle quote_asset must equal the collateral definition's account_id"
         );
     }
+
+    // 7. Numerical param bounds (spec §8). Shared with the `set_*` instructions
+    // so bootstrap and later updates enforce exactly the same bands.
+    crate::checks::assert_stability_fee_in_band(
+        params.initial_stability_fee_per_millisecond,
+        "initial_stability_fee_per_millisecond",
+    );
+    crate::checks::assert_collateralization_ratio_in_band(
+        params.initial_minimum_collateralization_ratio,
+        "initial_minimum_collateralization_ratio",
+    );
+    crate::checks::assert_controller_gains_in_band(
+        params.initial_controller_proportional_gain,
+        params.initial_controller_integral_gain,
+    );
+    crate::checks::assert_timing_milliseconds_in_band(
+        params.minimum_milliseconds_between_rate_updates,
+        "minimum_milliseconds_between_rate_updates",
+    );
+    crate::checks::assert_timing_milliseconds_in_band(
+        params.maximum_oracle_price_age_milliseconds,
+        "maximum_oracle_price_age_milliseconds",
+    );
     assert!(
-        params.initial_redemption_price > 0,
-        "initial_redemption_price must be positive"
+        (stablecoin_core::MINIMUM_REDEMPTION_PRICE..=stablecoin_core::MAXIMUM_REDEMPTION_PRICE)
+            .contains(&params.initial_redemption_price),
+        "initial_redemption_price must be within the §8 redemption-price bounds"
     );
     assert!(
         !params.stablecoin_name.is_empty(),
         "stablecoin_name must be non-empty"
     );
 
+    assert!(
+        stablecoin_core::debt_limits::valid_debt_limits(
+            params.minimum_debt_amount,
+            params.debt_ceiling
+        ),
+        "Debt limits require 0 < minimum_debt_amount <= debt_ceiling"
+    );
+
     // 8. Build the new global states
     let protocol_parameters_value = ProtocolParameters {
-        admin_account_id: admin.account_id,
+        schema_version: stablecoin_core::GLOBAL_SCHEMA_VERSION,
+        minimum_debt_amount: params.minimum_debt_amount,
+        debt_ceiling: params.debt_ceiling,
+        admin_account_id: params.initial_admin_account_id,
         freeze_authority_account_id: params.freeze_authority_account_id,
         stablecoin_definition_id: stablecoin_definition.account_id,
         collateral_definition_id: collateral_definition.account_id,
         market_price_oracle_id: market_price_oracle.account_id,
+        market_price_oracle_program_id: params.market_price_oracle_program_id,
         stability_fee_per_millisecond: params.initial_stability_fee_per_millisecond,
         controller_proportional_gain: params.initial_controller_proportional_gain,
         controller_integral_gain: params.initial_controller_integral_gain,
@@ -239,8 +243,10 @@ pub fn initialize_program(
         is_frozen: false,
     };
     let accumulator_value = StabilityFeeAccumulator {
+        schema_version: stablecoin_core::GLOBAL_SCHEMA_VERSION,
         accumulated_rate_at_last_accrual: FIXED_POINT_ONE,
         last_accrued_at: now,
+        total_normalized_debt: 0,
     };
     let redemption_value = RedemptionPriceState {
         redemption_price_at_last_update: params.initial_redemption_price,
@@ -249,58 +255,60 @@ pub fn initialize_program(
         last_updated_at: now,
     };
 
-    // 9. Post-states (9 accounts)
-    let mut protocol_parameters_post = protocol_parameters.account;
-    protocol_parameters_post.data = Data::from(&protocol_parameters_value);
-
-    let mut accumulator_post = stability_fee_accumulator.account;
-    accumulator_post.data = Data::from(&accumulator_value);
-
-    let mut redemption_post = redemption_price_state.account;
-    redemption_post.data = Data::from(&redemption_value);
-
-    let protocol_seed = compute_protocol_parameters_pda_seed();
-    let accumulator_seed = compute_stability_fee_accumulator_pda_seed();
-    let redemption_seed = compute_redemption_price_state_pda_seed();
+    // 9. State diffs (9 accounts)
+    //
+    // The three program PDAs are claimed by the writes themselves: since v0.2.5
+    // ownership of a default-owned account is acquired by writing data to it, so
+    // there is no separate `Claim::Pda` and no seed to present. Their addresses
+    // were already asserted against the PDA derivations above.
     let stablecoin_def_seed = compute_stablecoin_definition_pda_seed();
     let master_holding_seed = compute_stablecoin_master_holding_pda_seed();
 
     let token_program_id = collateral_definition.account.program_owner;
+    let stablecoin_definition_id = stablecoin_definition.account_id;
+    let stablecoin_master_holding_id = stablecoin_master_holding.account_id;
 
-    // For the chained Token::NewFungibleDefinition we mark both target PDAs
-    // authorized — the chained call's PDA seeds authorize the claim.
-    let mut stablecoin_def_authorized = stablecoin_definition.clone();
-    stablecoin_def_authorized.is_authorized = true;
-    let mut master_holding_authorized = stablecoin_master_holding.clone();
-    master_holding_authorized.is_authorized = true;
-
-    let post_states = vec![
-        AccountPostState::new(admin.account),
-        AccountPostState::new_claimed(protocol_parameters_post, Claim::Pda(protocol_seed)),
-        AccountPostState::new_claimed(accumulator_post, Claim::Pda(accumulator_seed)),
-        AccountPostState::new_claimed(redemption_post, Claim::Pda(redemption_seed)),
-        AccountPostState::new(stablecoin_definition.account.clone()),
-        AccountPostState::new(stablecoin_master_holding.account.clone()),
-        AccountPostState::new(collateral_definition.account.clone()),
-        AccountPostState::new(market_price_oracle.account.clone()),
-        AccountPostState::new(clock.account.clone()),
+    let state_diffs = vec![
+        AccountStateDiff::unchanged(deployment_authority),
+        AccountStateDiff::new(
+            protocol_parameters,
+            BalanceDiff::Add(0),
+            Data::from(&protocol_parameters_value),
+        ),
+        AccountStateDiff::new(
+            stability_fee_accumulator,
+            BalanceDiff::Add(0),
+            Data::from(&accumulator_value),
+        ),
+        AccountStateDiff::new(
+            redemption_price_state,
+            BalanceDiff::Add(0),
+            Data::from(&redemption_value),
+        ),
+        AccountStateDiff::unchanged(stablecoin_definition),
+        AccountStateDiff::unchanged(stablecoin_master_holding),
+        AccountStateDiff::unchanged(collateral_definition),
+        AccountStateDiff::unchanged(market_price_oracle),
+        AccountStateDiff::unchanged(clock),
     ];
 
+    // The chained call carries account ids; the PDA seeds below are what
+    // authorize the token program over both target PDAs.
     let new_definition_call = ChainedCall::new(
         token_program_id,
-        vec![stablecoin_def_authorized, master_holding_authorized],
+        vec![stablecoin_definition_id, stablecoin_master_holding_id],
         &token_core::Instruction::NewFungibleDefinition {
             name: params.stablecoin_name.to_owned(),
             total_supply: 0,
             // Self/PDA authority: the definition account is its own mint authority, so
             // `generate_debt` / `repay_debt` can mint and burn by presenting the
             // stablecoin definition PDA seed in their chained Token calls.
-            mint_authority: Some(stablecoin_definition.account_id),
+            mint_authority: Some(stablecoin_definition_id),
         },
     )
     .with_pda_seeds(vec![stablecoin_def_seed, master_holding_seed]);
 
-    (post_states, vec![new_definition_call])
+    (state_diffs, vec![new_definition_call])
 }
 
 #[cfg(test)]
@@ -311,15 +319,18 @@ pub fn initialize_program(
     reason = "tests deliberately panic on bad state via assert!/#[should_panic] and index fixed-size vectors"
 )]
 mod tests {
-    use nssa_core::account::Nonce;
-    use stablecoin_core::compute_protocol_parameters_pda_seed;
+    use lee_core::{
+        account::Nonce,
+        program::{ProgramHeader, PROGRAM_LOADER_ACCOUNT_ID},
+    };
 
     use super::*;
+    use crate::StateDiffExt;
 
-    const STABLECOIN_PROGRAM_ID: ProgramId = [3u32; 8];
-    const TOKEN_PROGRAM_ID: ProgramId = [2u32; 8];
-    const ORACLE_PROGRAM_ID: ProgramId = [4u32; 8];
-    const CLOCK_PROGRAM_ID: ProgramId = [5u32; 8];
+    const STABLECOIN_PROGRAM_ID: AccountId = AccountId::new([3u8; 32]);
+    const TOKEN_PROGRAM_ID: AccountId = AccountId::new([2u8; 32]);
+    const ORACLE_PROGRAM_ID: AccountId = AccountId::new([4u8; 32]);
+    const CLOCK_PROGRAM_ID: AccountId = AccountId::new([5u8; 32]);
     const NOW: u64 = 1_700_000_000;
 
     fn admin_id() -> AccountId {
@@ -354,11 +365,24 @@ mod tests {
         compute_stablecoin_master_holding_pda(STABLECOIN_PROGRAM_ID)
     }
 
-    fn admin_account() -> AccountWithMetadata {
+    fn deployment_authority_account() -> AccountWithMetadata {
         AccountWithMetadata {
-            account: Account::default(),
+            account: Account {
+                program_owner: PROGRAM_LOADER_ACCOUNT_ID,
+                balance: 42,
+                data: Data::try_from(
+                    ProgramHeader {
+                        image_id: [0xAA; 8],
+                        program_first_segment: AccountId::new([0xBB; 32]),
+                        immutable: true,
+                    }
+                    .to_bytes(),
+                )
+                .expect("header data fits"),
+                nonce: Nonce(7),
+            },
             is_authorized: true,
-            account_id: admin_id(),
+            account_id: STABLECOIN_PROGRAM_ID,
         }
     }
 
@@ -396,7 +420,8 @@ mod tests {
                 data: Data::from(&OraclePriceAccount {
                     base_asset: stablecoin_def_id(),
                     quote_asset: collateral_definition_id(),
-                    price: FIXED_POINT_ONE / 2,
+                    // 0.5 in the oracle's Q64.64 encoding.
+                    price: 1 << 63,
                     timestamp: NOW,
                     source_id: oracle_source_id(),
                     confidence_interval: 0,
@@ -439,12 +464,16 @@ mod tests {
             maximum_oracle_price_age_milliseconds: 900_000,
             initial_redemption_price: FIXED_POINT_ONE / 2,
             stablecoin_name: "test-stable",
+            initial_admin_account_id: admin_id(),
+            minimum_debt_amount: 10,
+            debt_ceiling: 1_000_000,
+            market_price_oracle_program_id: ORACLE_PROGRAM_ID,
         }
     }
 
-    fn invoke(params: InitializeProgramParams<'_>) -> (Vec<AccountPostState>, Vec<ChainedCall>) {
+    fn invoke(params: InitializeProgramParams<'_>) -> (Vec<AccountStateDiff>, Vec<ChainedCall>) {
         initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -469,11 +498,20 @@ mod tests {
     fn happy_path_protocol_parameters_post_state_has_expected_fields() {
         let (post_states, _) = invoke(ok_params());
         let pp_post = &post_states[1];
+        // Writing the data is the claim: v0.2.5 makes the writing program the owner of a
+        // default-owned account. The PDA address is asserted against its derivation above.
+        assert!(pp_post.writes_data());
         assert_eq!(
-            pp_post.required_claim(),
-            Some(Claim::Pda(compute_protocol_parameters_pda_seed()))
+            pp_post.post_owner(STABLECOIN_PROGRAM_ID),
+            STABLECOIN_PROGRAM_ID
         );
-        let decoded = ProtocolParameters::try_from(&pp_post.account().data).expect("decode");
+        let decoded = ProtocolParameters::try_from(pp_post.post_data()).expect("decode");
+        assert_eq!(
+            decoded.schema_version,
+            stablecoin_core::GLOBAL_SCHEMA_VERSION
+        );
+        assert_eq!(decoded.minimum_debt_amount, 10);
+        assert_eq!(decoded.debt_ceiling, 1_000_000);
         assert_eq!(decoded.admin_account_id, admin_id());
         assert_eq!(decoded.freeze_authority_account_id, freeze_id());
         assert_eq!(decoded.stablecoin_definition_id, stablecoin_def_id());
@@ -486,16 +524,21 @@ mod tests {
     fn happy_path_accumulator_starts_at_fixed_point_one_with_now() {
         let (post_states, _) = invoke(ok_params());
         let acc_post = &post_states[2];
-        let decoded = StabilityFeeAccumulator::try_from(&acc_post.account().data).expect("decode");
+        let decoded = StabilityFeeAccumulator::try_from(acc_post.post_data()).expect("decode");
         assert_eq!(decoded.accumulated_rate_at_last_accrual, FIXED_POINT_ONE);
         assert_eq!(decoded.last_accrued_at, NOW);
+        assert_eq!(
+            decoded.schema_version,
+            stablecoin_core::GLOBAL_SCHEMA_VERSION
+        );
+        assert_eq!(decoded.total_normalized_debt, 0);
     }
 
     #[test]
     fn happy_path_redemption_state_starts_at_params_initial_redemption_price() {
         let (post_states, _) = invoke(ok_params());
         let rp_post = &post_states[3];
-        let decoded = RedemptionPriceState::try_from(&rp_post.account().data).expect("decode");
+        let decoded = RedemptionPriceState::try_from(rp_post.post_data()).expect("decode");
         assert_eq!(decoded.redemption_price_at_last_update, FIXED_POINT_ONE / 2);
         assert_eq!(decoded.redemption_rate_per_millisecond, FIXED_POINT_ONE);
         assert_eq!(decoded.controller_integral_term, 0);
@@ -506,20 +549,22 @@ mod tests {
     fn happy_path_clock_post_state_is_unchanged_and_unclaimed() {
         let (post_states, _) = invoke(ok_params());
         let clock_post = &post_states[8];
-        assert_eq!(clock_post.required_claim(), None);
-        assert_eq!(clock_post.account(), &clock_account().account);
+        assert_eq!(
+            clock_post.post_owner(STABLECOIN_PROGRAM_ID),
+            clock_post.pre_state.account.program_owner
+        );
+        assert_eq!(
+            clock_post.post_account(STABLECOIN_PROGRAM_ID),
+            clock_account().account
+        );
     }
 
     #[test]
     fn happy_path_chained_call_is_new_fungible_definition_with_total_supply_zero_and_two_seeds() {
         let (_, chained_calls) = invoke(ok_params());
-        let mut def_authorized = uninit(stablecoin_def_id());
-        def_authorized.is_authorized = true;
-        let mut master_authorized = uninit(master_holding_id());
-        master_authorized.is_authorized = true;
         let expected = ChainedCall::new(
             TOKEN_PROGRAM_ID,
-            vec![def_authorized, master_authorized],
+            vec![stablecoin_def_id(), master_holding_id()],
             &token_core::Instruction::NewFungibleDefinition {
                 name: "test-stable".to_owned(),
                 total_supply: 0,
@@ -535,12 +580,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Admin authorization is missing")]
-    fn requires_admin_authorization() {
-        let mut admin = admin_account();
-        admin.is_authorized = false;
+    #[should_panic(expected = "Deployment authority authorization is missing")]
+    fn requires_deployment_authority_authorization() {
+        let mut deployment_authority = deployment_authority_account();
+        deployment_authority.is_authorized = false;
         let _ = initialize_program(
-            admin,
+            deployment_authority,
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -555,12 +600,51 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "Deployment authority must be the executing program header")]
+    fn rejects_unrelated_authorized_account() {
+        let mut unrelated = deployment_authority_account();
+        unrelated.account_id = admin_id();
+        let _ = initialize_program(
+            unrelated,
+            uninit(protocol_parameters_id()),
+            uninit(accumulator_id()),
+            uninit(redemption_id()),
+            uninit(stablecoin_def_id()),
+            uninit(master_holding_id()),
+            collateral_definition_account(),
+            oracle_account(),
+            clock_account(),
+            STABLECOIN_PROGRAM_ID,
+            ok_params(),
+        );
+    }
+
+    #[test]
+    fn preserves_deployment_header() {
+        let (post_states, _) = invoke(ok_params());
+        assert_eq!(
+            post_states[0],
+            AccountStateDiff::unchanged(deployment_authority_account())
+        );
+    }
+
+    #[test]
+    fn deployment_header_can_be_selected_as_initial_admin() {
+        let mut params = ok_params();
+        params.initial_admin_account_id = STABLECOIN_PROGRAM_ID;
+        let (post_states, _) = invoke(params);
+        let decoded = ProtocolParameters::try_from(post_states[1].post_data()).expect("decode");
+        assert_eq!(decoded.admin_account_id, STABLECOIN_PROGRAM_ID);
+        assert_eq!(post_states.len(), 9);
+    }
+
+    #[test]
     #[should_panic(expected = "ProtocolParameters account must be uninitialized")]
     fn rejects_initialized_protocol_parameters() {
         let mut pp = uninit(protocol_parameters_id());
         pp.account.program_owner = STABLECOIN_PROGRAM_ID;
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             pp,
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -580,7 +664,7 @@ mod tests {
         let mut acc = uninit(accumulator_id());
         acc.account.program_owner = STABLECOIN_PROGRAM_ID;
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             acc,
             uninit(redemption_id()),
@@ -600,7 +684,7 @@ mod tests {
         let mut rp = uninit(redemption_id());
         rp.account.program_owner = STABLECOIN_PROGRAM_ID;
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             rp,
@@ -620,7 +704,7 @@ mod tests {
         let mut sd = uninit(stablecoin_def_id());
         sd.account.program_owner = TOKEN_PROGRAM_ID;
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -640,7 +724,7 @@ mod tests {
         let mut mh = uninit(master_holding_id());
         mh.account.program_owner = TOKEN_PROGRAM_ID;
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -661,7 +745,7 @@ mod tests {
     fn rejects_wrong_protocol_parameters_pda() {
         let pp = uninit(AccountId::new([0xDE; 32]));
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             pp,
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -681,7 +765,7 @@ mod tests {
     )]
     fn rejects_wrong_accumulator_pda() {
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(AccountId::new([0xDE; 32])),
             uninit(redemption_id()),
@@ -701,7 +785,7 @@ mod tests {
         let mut clock = clock_account();
         clock.account_id = AccountId::new([0xC1; 32]);
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -719,7 +803,7 @@ mod tests {
     #[should_panic(expected = "Collateral definition account must be initialized")]
     fn rejects_uninitialized_collateral_definition() {
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -734,10 +818,54 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Market price oracle account must be initialized")]
-    fn rejects_uninitialized_oracle() {
-        let _ = initialize_program(
-            admin_account(),
+    #[should_panic(expected = "Market price oracle program owner does not match")]
+    fn rejects_an_oracle_from_an_untrusted_program() {
+        let mut oracle = oracle_account();
+        oracle.account.program_owner = AccountId::new([99; 32]);
+        let params = ok_params();
+        initialize_program(
+            deployment_authority_account(),
+            uninit(protocol_parameters_id()),
+            uninit(accumulator_id()),
+            uninit(redemption_id()),
+            uninit(stablecoin_def_id()),
+            uninit(master_holding_id()),
+            collateral_definition_account(),
+            oracle,
+            clock_account(),
+            STABLECOIN_PROGRAM_ID,
+            params,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Market price oracle program must not be the default owner")]
+    fn rejects_a_default_trusted_oracle_program() {
+        let oracle = uninit(oracle_id());
+        let mut params = ok_params();
+        params.market_price_oracle_program_id = AccountId::default();
+        initialize_program(
+            deployment_authority_account(),
+            uninit(protocol_parameters_id()),
+            uninit(accumulator_id()),
+            uninit(redemption_id()),
+            uninit(stablecoin_def_id()),
+            uninit(master_holding_id()),
+            collateral_definition_account(),
+            oracle,
+            clock_account(),
+            STABLECOIN_PROGRAM_ID,
+            params,
+        );
+    }
+
+    #[test]
+    fn binds_an_oracle_that_does_not_exist_yet() {
+        // RAI deploys its rate setter against a TWAP feed that is not valid yet;
+        // here the admin binds the address of an oracle that will only exist once
+        // the stablecoin trades (spec §3.2).
+        let (post_states, _) = initialize_program(
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -749,6 +877,10 @@ mod tests {
             STABLECOIN_PROGRAM_ID,
             ok_params(),
         );
+        let parameters =
+            ProtocolParameters::try_from(post_states[1].post_data()).expect("parameters");
+        assert_eq!(parameters.market_price_oracle_id, oracle_id());
+        assert_eq!(parameters.market_price_oracle_program_id, ORACLE_PROGRAM_ID);
     }
 
     #[test]
@@ -761,7 +893,7 @@ mod tests {
         decoded.base_asset = AccountId::new([0xBA; 32]);
         oracle.account.data = Data::from(&decoded);
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -785,7 +917,7 @@ mod tests {
         decoded.quote_asset = AccountId::new([0xCC; 32]);
         oracle.account.data = Data::from(&decoded);
         let _ = initialize_program(
-            admin_account(),
+            deployment_authority_account(),
             uninit(protocol_parameters_id()),
             uninit(accumulator_id()),
             uninit(redemption_id()),
@@ -809,9 +941,10 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "initial_stability_fee_per_millisecond above sane upper bound")]
-    fn rejects_stability_fee_above_2x() {
+    fn rejects_stability_fee_above_the_yearly_cap() {
         let mut p = ok_params();
-        p.initial_stability_fee_per_millisecond = FIXED_POINT_ONE * 2 + 1;
+        p.initial_stability_fee_per_millisecond =
+            crate::checks::MAXIMUM_STABILITY_FEE_PER_MILLISECOND + 1;
         let _ = invoke(p);
     }
 
@@ -848,10 +981,32 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "initial_redemption_price must be positive")]
+    #[should_panic(
+        expected = "initial_redemption_price must be within the §8 redemption-price bounds"
+    )]
     fn rejects_zero_initial_redemption_price() {
         let mut p = ok_params();
         p.initial_redemption_price = 0;
+        let _ = invoke(p);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "initial_redemption_price must be within the §8 redemption-price bounds"
+    )]
+    fn rejects_initial_redemption_price_below_the_floor() {
+        let mut p = ok_params();
+        p.initial_redemption_price = stablecoin_core::MINIMUM_REDEMPTION_PRICE - 1;
+        let _ = invoke(p);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "initial_redemption_price must be within the §8 redemption-price bounds"
+    )]
+    fn rejects_initial_redemption_price_above_the_ceiling() {
+        let mut p = ok_params();
+        p.initial_redemption_price = stablecoin_core::MAXIMUM_REDEMPTION_PRICE + 1;
         let _ = invoke(p);
     }
 
@@ -861,5 +1016,14 @@ mod tests {
         let mut p = ok_params();
         p.stablecoin_name = "";
         let _ = invoke(p);
+    }
+    #[test]
+    fn initialize_rejects_invalid_debt_limits() {
+        for (minimum, ceiling) in [(0, 100), (1, 0), (101, 100)] {
+            let mut params = ok_params();
+            params.minimum_debt_amount = minimum;
+            params.debt_ceiling = ceiling;
+            assert!(std::panic::catch_unwind(|| invoke(params)).is_err());
+        }
     }
 }

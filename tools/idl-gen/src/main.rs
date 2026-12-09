@@ -22,8 +22,13 @@ fn run() -> Result<(), String> {
         .ok_or_else(|| "Usage: idl-gen <source-file>".to_owned())?;
     let dependencies = find_path_dependencies(&path);
     let dep_dirs = dependencies.values().cloned().collect::<Vec<_>>();
-    let idl = spel_framework_core::idl_gen::generate_idl_from_file_with_deps(&path, &dep_dirs)
-        .map_err(|error| error.to_string())?;
+    let mut on_warning = |message: String| eprintln!("warning: {message}");
+    let idl = spel_framework_core::idl_gen::generate_idl_from_file_with_deps(
+        &path,
+        &dep_dirs,
+        &mut on_warning,
+    )
+    .map_err(|error| error.to_string())?;
 
     // spel-framework emits the top-level `types` array in HashMap iteration
     // order, which is non-deterministic across processes. Sort it by name so

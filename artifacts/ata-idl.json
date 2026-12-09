@@ -27,7 +27,7 @@
       "args": [
         {
           "name": "token_program_id",
-          "type": "program_id"
+          "type": "account_id"
         }
       ],
       "variant_index": 0
@@ -57,7 +57,7 @@
       "args": [
         {
           "name": "token_program_id",
-          "type": "program_id"
+          "type": "account_id"
         },
         {
           "name": "amount",
@@ -91,7 +91,7 @@
       "args": [
         {
           "name": "token_program_id",
-          "type": "program_id"
+          "type": "account_id"
         },
         {
           "name": "amount",

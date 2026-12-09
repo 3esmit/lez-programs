@@ -1,7 +1,8 @@
-.PHONY: build-programs clippy clippy-guest clippy-all test integration-test fmt idl changelog release
+.PHONY: build-programs clippy clippy-guest clippy-all check-benchmark test integration-test test-apps check-lez-core-version fmt idl changelog release
 
+# Builds every guest, or a subset: make build-programs PROGRAMS="amm token"
 build-programs:
-	./scripts/build-guests.sh
+	./scripts/build-guests.sh $(PROGRAMS)
 
 clippy:
 	RISC0_SKIP_BUILD=1 cargo clippy --workspace --all-targets -- -D warnings
@@ -13,11 +14,23 @@ clippy-guest:
 
 clippy-all: clippy clippy-guest
 
+# The benchmark crate is excluded from the workspace, so workspace builds never compile it.
+check-benchmark:
+	RISC0_SKIP_BUILD=1 cargo clippy --manifest-path programs/benchmark/Cargo.toml --all-targets -- -D warnings
+
 test:
 	RISC0_DEV_MODE=1 cargo test --workspace
 
 integration-test:
 	RISC0_DEV_MODE=1 cargo test -p integration_tests
+
+# Wallet, AMM and token app tests (C++ and QML), with Qt from the flake's nixpkgs.
+test-apps:
+	./scripts/test-apps.sh
+
+# Every flake pins one lez_core rev, and each metadata.json declares that rev's version.
+check-lez-core-version:
+	./scripts/check-lez-core-version.sh
 
 fmt:
 	cargo +nightly fmt --all
@@ -43,3 +56,11 @@ release:
 	git commit -m "chore(release): $$VERSION" && \
 	git tag -a "$$VERSION" -m "$$VERSION" && \
 	echo "Tagged $$VERSION. Push with: git push origin $$(git rev-parse --abbrev-ref HEAD) $$VERSION"
+
+# Build and run the Logos module test suites (amm, token, stablecoin, oracle).
+# Building each *-module-tests package runs its tests; -L prints their output.
+.PHONY: test-modules
+test-modules:
+	nix build --no-link -L \
+		.#amm-module-tests .#token-module-tests \
+		.#stablecoin-module-tests .#oracle-module-tests

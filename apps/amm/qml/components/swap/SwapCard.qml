@@ -5,8 +5,8 @@ import "../shared"
 import "../../state"
 
 // The real swap UI: two token inputs (sell/buy), a token picker (backed by
-// AmmUiBackend::tokenList()/TOKENS_CONFIG via SwapPage). Editing either side
-// server-quotes that direction (swapExactInQuote / swapExactOutQuote) and the
+// AmmUiBackend::tokenList()'s current registry snapshot via SwapPage). Editing
+// either side server-quotes that direction (swapExactInQuote / swapExactOutQuote) and the
 // matching submit slot (swapExactInput / swapExactOutput) runs on confirm — see
 // apps/amm/src/AmmUiBackend.rep for the exact contract.
 Rectangle {
@@ -16,6 +16,14 @@ Rectangle {
     property var tokens: []
     // Real backend replica (logos.module("amm_ui")), wired from SwapPage.
     property var backend: null
+    property var runtime: typeof logos !== "undefined" ? logos : null
+    readonly property int contextRevision: root.backend ? root.backend.swapContextRevision : -1
+
+    onContextRevisionChanged: {
+        root.requestResolve()
+        root.requestQuoteIn()
+        root.requestQuoteOut()
+    }
 
     // The wallet's token holdings (backend.tokenHoldings()), fed to each slot's
     // account selector; the chosen input/output holding ids drive the submit.
@@ -47,15 +55,15 @@ Rectangle {
     // ── Exact-input quote (backend.swapExactInQuote) ────────────────────────
     property bool quoteInLoading: false
     property string quoteInError: ""
-    property string quoteExpectedOutRaw: "0"
-    property string quoteMinReceivedRaw: "0"
+    property string quoteExpectedOut: "0"
+    property string quoteMinReceived: "0"
     property int quotePriceImpactBps: 0
 
     // ── Exact-output quote (backend.swapExactOutQuote) ──────────────────────
     property bool quoteOutLoading: false
     property string quoteOutError: ""
-    property string quoteRequiredInRaw: "0"
-    property string quoteMaxInRaw: "0"
+    property string quoteRequiredIn: "0"
+    property string quoteMaxIn: "0"
     property int quoteOutPriceImpactBps: 0
 
     // ── Swap submission (backend.swapExactInput) ────────────────────────────
@@ -110,7 +118,7 @@ Rectangle {
     onSlippageTolerancePercentChanged: { root.requestQuoteIn(); root.requestQuoteOut() }
 
     function doResolvePool() {
-        if (!root.backend || !root.sellToken || !root.buyToken)
+        if (!root.backend || !root.runtime || !root.sellToken || !root.buyToken)
             return
 
         // Capture the pair this request is for. resolvePool callbacks can arrive
@@ -121,14 +129,16 @@ Rectangle {
         // newer in-flight request owns it.
         var reqSell = root.sellToken.definitionId
         var reqBuy = root.buyToken.definitionId
+        var reqContext = root.contextRevision
         function isStale() {
-            return !root.sellToken || !root.buyToken
+            return root.contextRevision !== reqContext
+                || !root.sellToken || !root.buyToken
                 || root.sellToken.definitionId !== reqSell
                 || root.buyToken.definitionId !== reqBuy
         }
 
         root.poolLoading = true
-        logos.watch(root.backend.resolvePoolAccount(reqSell, reqBuy),
+        root.runtime.watch(root.backend.resolvePoolAccount(reqSell, reqBuy),
             function (pool) {
                 if (isStale())
                     return
@@ -162,8 +172,8 @@ Rectangle {
     }
 
     function resetQuoteIn() {
-        root.quoteExpectedOutRaw = "0"
-        root.quoteMinReceivedRaw = "0"
+        root.quoteExpectedOut = "0"
+        root.quoteMinReceived = "0"
         root.quotePriceImpactBps = 0
     }
 
@@ -189,7 +199,7 @@ Rectangle {
     }
 
     function doQuoteIn() {
-        if (!root.backend || root.editingSide !== "sell"
+        if (!root.backend || !root.runtime || root.editingSide !== "sell"
             || !root.sellToken || !root.buyToken || root.parsedSellInput <= 0) {
             root.quoteInLoading = false
             return
@@ -201,24 +211,27 @@ Rectangle {
         var reqSell = root.sellToken.definitionId
         var reqBuy = root.buyToken.definitionId
         var reqAmount = root.sellInput
+        var reqContext = root.contextRevision
+        var slippageBps = Math.round(root.slippageTolerancePercent * 100)
         function isStale() {
-            return root.editingSide !== "sell"
+            return root.contextRevision !== reqContext
+                || Math.round(root.slippageTolerancePercent * 100) !== slippageBps
+                || root.editingSide !== "sell"
                 || !root.sellToken || !root.buyToken
                 || root.sellToken.definitionId !== reqSell
                 || root.buyToken.definitionId !== reqBuy
                 || root.sellInput !== reqAmount
         }
 
-        var slippageBps = Math.round(root.slippageTolerancePercent * 100)
         root.quoteInLoading = true
-        logos.watch(root.backend.swapExactInQuote(reqSell, reqBuy, reqAmount, slippageBps),
+        root.runtime.watch(root.backend.swapExactInQuote(reqSell, reqBuy, reqAmount, slippageBps),
             function (quote) {
                 if (isStale())
                     return
                 root.quoteInLoading = false
                 if (quote && quote.status === "ok") {
-                    root.quoteExpectedOutRaw = quote.expectedOutRaw || "0"
-                    root.quoteMinReceivedRaw = quote.minReceivedRaw || "0"
+                    root.quoteExpectedOut = quote.expectedOut || "0"
+                    root.quoteMinReceived = quote.minReceived || "0"
                     root.quotePriceImpactBps = quote.priceImpactBps || 0
                     root.quoteInError = ""
                 } else {
@@ -247,8 +260,8 @@ Rectangle {
     }
 
     function resetQuoteOut() {
-        root.quoteRequiredInRaw = "0"
-        root.quoteMaxInRaw = "0"
+        root.quoteRequiredIn = "0"
+        root.quoteMaxIn = "0"
         root.quoteOutPriceImpactBps = 0
     }
 
@@ -283,7 +296,7 @@ Rectangle {
 
     function doQuoteOut() {
         var amountOut = root.normalizedAmountOut()
-        if (!root.backend || root.editingSide !== "buy"
+        if (!root.backend || !root.runtime || root.editingSide !== "buy"
             || !root.sellToken || !root.buyToken || amountOut === "") {
             root.quoteOutLoading = false
             return
@@ -294,25 +307,28 @@ Rectangle {
         // Staleness is keyed on the raw field text (a further edit re-quotes),
         // while the backend gets the normalized base-units amount.
         var reqInput = root.buyInput
+        var reqContext = root.contextRevision
+        var slippageBps = Math.round(root.slippageTolerancePercent * 100)
         function isStale() {
-            return root.editingSide !== "buy"
+            return root.contextRevision !== reqContext
+                || Math.round(root.slippageTolerancePercent * 100) !== slippageBps
+                || root.editingSide !== "buy"
                 || !root.sellToken || !root.buyToken
                 || root.sellToken.definitionId !== reqSell
                 || root.buyToken.definitionId !== reqBuy
                 || root.buyInput !== reqInput
         }
 
-        var slippageBps = Math.round(root.slippageTolerancePercent * 100)
         root.quoteOutLoading = true
         // tokenIn is the sold token (sell), tokenOut is the bought token (buy).
-        logos.watch(root.backend.swapExactOutQuote(reqSell, reqBuy, amountOut, slippageBps),
+        root.runtime.watch(root.backend.swapExactOutQuote(reqSell, reqBuy, amountOut, slippageBps),
             function (quote) {
                 if (isStale())
                     return
                 root.quoteOutLoading = false
                 if (quote && quote.status === "ok") {
-                    root.quoteRequiredInRaw = quote.requiredInRaw || "0"
-                    root.quoteMaxInRaw = quote.maxInRaw || "0"
+                    root.quoteRequiredIn = quote.requiredIn || "0"
+                    root.quoteMaxIn = quote.maxIn || "0"
                     root.quoteOutPriceImpactBps = quote.priceImpactBps || 0
                     root.quoteOutError = ""
                 } else {
@@ -348,11 +364,11 @@ Rectangle {
     // exact figures shown and submitted come from the raw quote strings directly.
     readonly property real parsedSellAmount: editingSide === "sell"
         ? parsedSellInput
-        : (Number(root.quoteRequiredInRaw) || 0)
+        : (Number(root.quoteRequiredIn) || 0)
 
     readonly property real parsedBuyAmount: editingSide === "buy"
         ? parsedBuyInput
-        : (Number(root.quoteExpectedOutRaw) || 0)
+        : (Number(root.quoteExpectedOut) || 0)
 
     readonly property real feeAmount: swapState.feeAmount(parsedSellAmount)
 
@@ -362,7 +378,7 @@ Rectangle {
     // The quote's exact-integer bound, verbatim (no Number()/double round-trip,
     // which would lose precision on large u128 values and diverge from execution):
     // min received (exact input) or max sent (exact output).
-    readonly property string boundRaw: editingSide === "sell" ? root.quoteMinReceivedRaw : root.quoteMaxInRaw
+    readonly property string bound: editingSide === "sell" ? root.quoteMinReceived : root.quoteMaxIn
     readonly property string boundSymbol: editingSide === "sell"
         ? (buyToken ? buyToken.symbol : "")
         : (sellToken ? sellToken.symbol : "")
@@ -381,10 +397,15 @@ Rectangle {
     readonly property bool outputExceedsLiquidity: editingSide === "buy" && root.quoteOutError === "output_exceeds_liquidity"
     // Loading flag for whichever direction the user is editing.
     readonly property bool quoteLoading: editingSide === "sell" ? root.quoteInLoading : root.quoteOutLoading
-    // True only when THIS app's wallet is connected. The backend also enforces
-    // this before submitting, but gate the UI too so a disconnected app never
-    // even initiates a swap against the shared wallet.
-    readonly property bool walletOpen: root.backend !== null && root.backend.isWalletOpen
+    // True only when THIS app's wallet is connected and synchronized. The backend
+    // also enforces this before submitting, but gate the UI too so a wallet that is
+    // still loading cannot initiate a swap against incomplete account state.
+    readonly property bool walletSynchronizing: root.backend !== null
+        && root.backend.initialSync === true
+        && (root.backend.syncStatus === "opening" || root.backend.syncStatus === "syncing")
+    readonly property bool walletOpen: root.backend !== null
+                                       && root.backend.isWalletOpen
+                                       && root.backend.walletStateReady === true
 
     // Both directions are submittable: exact input via swapExactInput, exact
     // output via swapExactOutput. The typed side and the quoted side must both be
@@ -405,10 +426,12 @@ Rectangle {
         if (root.swapInProgress) return qsTr("Submitting…")
         if (!hasAmount) return qsTr("Enter an amount")
         if (root.poolLoading || !root.poolResolved) return qsTr("Resolving pool…")
+        if (root.poolError.length > 0) return qsTr("Pool unavailable")
         if (!root.poolExists) return qsTr("No pool / no liquidity")
         if (root.quoteLoading) return qsTr("Quoting…")
         if (outputExceedsLiquidity) return qsTr("Insufficient liquidity")
         if (parsedSellAmount <= 0 || parsedBuyAmount <= 0) return qsTr("Amount too small")
+        if (root.walletSynchronizing) return qsTr("Synchronizing wallet…")
         if (!root.walletOpen) return qsTr("Connect wallet to swap")
         if (root.sellHolding.length === 0 || root.buyHolding.length === 0)
             return qsTr("Select token accounts")
@@ -419,6 +442,12 @@ Rectangle {
         if (!root.backend) return qsTr("Wallet backend not ready.")
         if (!tokensSelected) return ""
         if (root.poolLoading) return qsTr("Looking up pool…")
+        if (root.poolError === "pool_read_failed")
+            return qsTr("Could not read the pool account. Check the connection and retry.")
+        if (root.poolError === "pool_address_occupied")
+            return qsTr("Another account occupies the pool address.")
+        if (root.poolError === "bad_config")
+            return qsTr("The AMM app configuration is invalid.")
         if (root.poolError.length > 0) return root.poolError
         if (root.poolResolved && !root.poolExists) return qsTr("No pool / no liquidity for this pair.")
         if (root.outputExceedsLiquidity) return qsTr("Not enough liquidity for that output amount.")
@@ -432,11 +461,11 @@ Rectangle {
     // output in the Sell direction.
     readonly property string sellDisplay: editingSide === "sell"
         ? sellInput
-        : ((root.quoteRequiredInRaw && root.quoteRequiredInRaw !== "0") ? root.quoteRequiredInRaw : "")
+        : ((root.quoteRequiredIn && root.quoteRequiredIn !== "0") ? root.quoteRequiredIn : "")
 
     readonly property string buyDisplay: editingSide === "buy"
         ? buyInput
-        : ((root.quoteExpectedOutRaw && root.quoteExpectedOutRaw !== "0") ? root.quoteExpectedOutRaw : "")
+        : ((root.quoteExpectedOut && root.quoteExpectedOut !== "0") ? root.quoteExpectedOut : "")
 
     // Confirmation-dialog preview. The typed side is exact; the quoted side and
     // the slippage bound come from the quote's exact-integer strings. boundValue
@@ -444,11 +473,22 @@ Rectangle {
     function buildSnapshot() {
         var isExactIn = editingSide === "sell"
         return {
+            "intent": {
+                "contextRevision": root.contextRevision,
+                "swapMode": isExactIn ? "swap-exact-input" : "swap-exact-output",
+                "sellDefinitionId": sellToken ? String(sellToken.definitionId) : "",
+                "buyDefinitionId": buyToken ? String(buyToken.definitionId) : "",
+                "sellHoldingId": root.sellHolding,
+                "buyHoldingId": root.buyHolding,
+                "amount": isExactIn ? root.sellInput : root.normalizedAmountOut(),
+                "bound": root.bound,
+                "deadline": "18446744073709551615"
+            },
             "sellToken": sellToken ? sellToken.symbol : "",
             "buyToken": buyToken ? buyToken.symbol : "",
-            "sellAmount": isExactIn ? root.sellInput : root.quoteRequiredInRaw,
-            "buyAmount": isExactIn ? root.quoteExpectedOutRaw : root.buyInput,
-            "boundValue": isExactIn ? root.quoteMinReceivedRaw : root.quoteMaxInRaw,
+            "sellAmount": isExactIn ? root.sellInput : root.quoteRequiredIn,
+            "buyAmount": isExactIn ? root.quoteExpectedOut : root.buyInput,
+            "boundValue": isExactIn ? root.quoteMinReceived : root.quoteMaxIn,
             "feeAmount": swapState.formatTokenAmount(feeAmount, sellToken ? sellToken.symbol : ""),
             "priceImpactPercent": swapState.formatPercent(priceImpactPercent),
             "priceImpactPercentValue": priceImpactPercent,
@@ -458,46 +498,52 @@ Rectangle {
         }
     }
 
+    // JSON with sorted keys: a snapshot passed through a QML signal comes back as a
+    // QVariantMap, which reorders its keys.
+    function canonicalJson(value) {
+        return JSON.stringify(value, function(key, v) {
+            if (v === null || typeof v !== "object" || Array.isArray(v))
+                return v
+            var sorted = {}
+            Object.keys(v).sort().forEach(function(k) { sorted[k] = v[k] })
+            return sorted
+        })
+    }
+
     // Called by SwapPage once the user confirms in SwapConfirmationDialog.
-    // Submits the real on-chain swap for the tokens/amounts in SwapCard's live
-    // state, in whichever direction the user is editing.
-    function executeSwap() {
-        if (!root.backend || !root.canSubmit)
+    // Refuse any changed preview, then submit only the captured intent. The
+    // backend checks its own context revision before forwarding the transaction.
+    function executeSwap(snapshot) {
+        if (!root.backend || !root.runtime || root.swapInProgress)
             return
+
+        if (!root.canSubmit || !snapshot
+                || root.canonicalJson(snapshot) !== root.canonicalJson(root.buildSnapshot())) {
+            root.swapError = qsTr("Swap details changed. Review the updated swap and confirm again.")
+            root.swapFailed(root.swapError)
+            return
+        }
 
         root.swapInProgress = true
         root.swapError = ""
 
-        // Max u64 sentinel: "ignore deadline", per AmmUiBackend.rep.
-        var deadline = "18446744073709551615"
-        var inDef = root.sellToken.definitionId
-        var outDef = root.buyToken.definitionId
-        // Holdings come from the per-slot account selector, not the token config.
-        var inHolding = root.sellHolding
-        var outHolding = root.buyHolding
-
-        // The on-chain guard is the quote's exact-integer bound: the exact-input
-        // floor (minReceivedRaw) or the exact-output ceiling (maxInRaw). The typed
-        // side (sellInput / buyInput) is the exact amount for that direction.
-        var pending = root.editingSide === "sell"
-            ? root.backend.swapExactInput(inDef, outDef, inHolding, outHolding,
-                                          root.sellInput, root.quoteMinReceivedRaw, deadline)
-            : root.backend.swapExactOutput(inDef, outDef, inHolding, outHolding,
-                                           root.buyInput, root.quoteMaxInRaw, deadline)
-
-        logos.watch(pending,
-            function (txHash) {
+        root.runtime.watch(root.backend.confirmedSwap(snapshot.intent),
+            function (result) {
                 root.swapInProgress = false
-                if (txHash && txHash.length > 0) {
+                if (result && result.status === "ok") {
                     root.swapSucceeded({
-                        "txHash": txHash,
-                        "sellToken": root.sellToken.symbol,
-                        "buyToken": root.buyToken.symbol
+                        "txHash": result.txHash,
+                        "sellToken": snapshot.sellToken,
+                        "buyToken": snapshot.buyToken
                     })
                     root.resetAmounts()
                     resolveDebounce.restart()
                 } else {
-                    root.swapError = qsTr("Swap failed (empty response from sequencer).")
+                    root.swapError = result && result.error === "swap_context_changed"
+                        ? qsTr("Wallet or network changed. Review the updated swap and confirm again.")
+                        : !root.backend.feePayerId
+                        ? qsTr("No funded public account to pay the network fee.")
+                        : qsTr("Swap failed (empty response from sequencer).")
                     root.swapFailed(root.swapError)
                 }
             },
@@ -647,7 +693,7 @@ Rectangle {
             priceImpactText: swapState.formatPercent(root.priceImpactPercent)
             priceImpactPercent: root.priceImpactPercent
             boundLabel: root.boundLabel
-            boundText: root.boundSymbol ? (root.boundRaw + " " + root.boundSymbol) : root.boundRaw
+            boundText: root.boundSymbol ? (root.bound + " " + root.boundSymbol) : root.bound
         }
 
         SlippageToleranceControl {

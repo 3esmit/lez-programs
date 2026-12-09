@@ -119,6 +119,8 @@ jobs:
           persist-credentials: false
 
       - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+        with:
+          extra_nix_config: accept-flake-config = true
 
       - name: Build and stage portable LGX files
         shell: bash
@@ -192,6 +194,8 @@ jobs:
           persist-credentials: false
 
       - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+        with:
+          extra_nix_config: accept-flake-config = true
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

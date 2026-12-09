@@ -22,7 +22,8 @@ TestCase {
         Liquidity.NewPositionForm {
             visible: false
             width: 760
-            newPositionContext: testCase.readyContext()
+            tokens: testCase.readyTokens()
+            walletReady: true
         }
     }
 
@@ -37,72 +38,68 @@ TestCase {
         signalName: "quoteRequested"
     }
 
-    function readyContext() {
-        return {
-            "status": "ready",
-            "tokens": [
-                {
-                    "definitionId": tokenLow,
-                    "name": "Low",
-                    "totalSupplyRaw": "1000000",
-                    "balanceRaw": "1000",
-                    "selectable": true
-                },
-                {
-                    "definitionId": tokenHigh,
-                    "name": "High",
-                    "totalSupplyRaw": "1000000000000",
-                    "balanceRaw": "5000000000",
-                    "selectable": true
-                }
-            ]
-        }
+    function readyTokens() {
+        return [
+            {
+                "definitionId": tokenLow,
+                "name": "Low",
+                "totalSupply": "1000000",
+                "balance": "1000"
+            },
+            {
+                "definitionId": tokenHigh,
+                "name": "High",
+                "totalSupply": "1000000000000",
+                "balance": "5000000000"
+            }
+        ]
     }
 
-    function rawAmountsContext() {
-        return {
-            "status": "ready",
-            "tokens": [
-                {
-                    "definitionId": tokenLow,
-                    "name": "Sir Mints-a-Lot",
-                    "totalSupplyRaw": "1000000000000",
-                    "balanceRaw": "1000000000",
-                    "selectable": true
-                },
-                {
-                    "definitionId": tokenHigh,
-                    "name": "Aurora",
-                    "totalSupplyRaw": "1000000000000",
-                    "balanceRaw": "1000000000",
-                    "selectable": true
-                }
-            ]
-        }
+    function rawAmountTokens() {
+        return [
+            {
+                "definitionId": tokenLow,
+                "name": "Sir Mints-a-Lot",
+                "totalSupply": "1000000000000",
+                "balance": "1000000000"
+            },
+            {
+                "definitionId": tokenHigh,
+                "name": "Aurora",
+                "totalSupply": "1000000000000",
+                "balance": "1000000000"
+            }
+        ]
     }
 
-    function flowState(quote) {
+    // Pool existence comes from the flow's resolvePool read; default it from the
+    // quote's poolStatus unless a test passes it explicitly.
+    function flowState(quote, poolExists) {
+        var status = quote ? quote.poolStatus : undefined
+        if (poolExists === undefined)
+            poolExists = status === "active_pool" ? true
+                       : status === "missing_pool" ? false : undefined
         return {
             "quote": quote || ({}),
-            "contextLoading": false,
+            "poolExists": poolExists,
             "quoteLoading": false,
             "quoteStale": false,
             "submitting": false
         }
     }
 
-    function createEmptyForm(context) {
+    function createEmptyForm(tokens) {
         var form = createTemporaryObject(formComponent, testCase, {
             "flowState": flowState(({})),
-            "newPositionContext": context || readyContext()
+            "tokens": tokens || readyTokens()
         })
         verify(form)
         wait(0)
         return form
     }
 
-    function createForm(context) {
-        var form = createEmptyForm(context)
+    function createForm(tokens) {
+        var form = createEmptyForm(tokens)
         form.selectToken("A", tokenLow)
         form.selectToken("B", tokenHigh)
         compare(form.selectedTokenAId, tokenLow)
@@ -116,6 +113,30 @@ TestCase {
         compare(form.selectedTokenBId, "")
         compare(form.amountA, "")
         compare(form.amountB, "")
+    }
+
+    function test_poolErrorsKeepPositionUnavailable_data() {
+        return [
+            { tag: "read", code: "pool_read_failed", submission: false,
+              message: "Could not read the pool account. Check the connection and retry." },
+            { tag: "occupied", code: "pool_address_occupied", submission: false,
+              message: "Another account occupies the pool address." },
+            { tag: "configuration", code: "bad_config", submission: false,
+              message: "The AMM app configuration is invalid." },
+            { tag: "exists", code: "already_exists", submission: true,
+              message: "A pool for this pair already exists. Refresh and retry." }
+        ]
+    }
+
+    function test_poolErrorsKeepPositionUnavailable(data) {
+        var form = createForm()
+        var state = flowState({ status: "error", code: data.code })
+        if (data.submission)
+            state.errorCode = data.code
+        form.flowState = state
+        compare(form.formErrorText(), data.message)
+        compare(form.missingPool, false)
+        compare(form.canConfirm, false)
     }
 
     function test_displayOrderMapsToCanonicalRequestAfterSwap() {
@@ -148,10 +169,10 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "missing_pool",
-            "minimumAmountARaw": "2",
-            "minimumAmountBRaw": "3",
-            "actualAmountARaw": "2",
-            "actualAmountBRaw": "3"
+            "minimumAmountA": "2",
+            "minimumAmountB": "3",
+            "actualAmountA": "2",
+            "actualAmountB": "3"
         }
         var form = createForm()
         form.priceAmountA = "3"
@@ -170,12 +191,12 @@ TestCase {
 
         var built = form.buildQuoteRequest()
         verify(built.ok)
-        compare(built.request.amountARaw, "4")
-        compare(built.request.amountBRaw, "6")
+        compare(built.request.amountA, "4")
+        compare(built.request.amountB, "6")
     }
 
     function test_missingPoolAcceptsLargeDirectAmountsFromEitherSide() {
-        var form = createForm(rawAmountsContext())
+        var form = createForm(rawAmountTokens())
         form.priceAmountA = "15"
         form.priceAmountB = "10"
         form.flowState = flowState({
@@ -183,10 +204,10 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "missing_pool",
-            "minimumAmountARaw": "26",
-            "minimumAmountBRaw": "39",
-            "actualAmountARaw": "26",
-            "actualAmountBRaw": "39"
+            "minimumAmountA": "26",
+            "minimumAmountB": "39",
+            "actualAmountA": "26",
+            "actualAmountB": "39"
         })
         wait(0)
 
@@ -195,9 +216,9 @@ TestCase {
         compare(form.amountB, "100")
         var built = form.buildQuoteRequest()
         verify(built.ok)
-        compare(built.request.amountARaw, "100")
-        compare(built.request.amountBRaw, "150")
-        compare(built.request.priceRaw, "27670116110564327424")
+        compare(built.request.amountA, "100")
+        compare(built.request.amountB, "150")
+        compare(built.request.price, "27670116110564327424")
         verify(!built.request.hasOwnProperty("depositScaleBps"))
 
         form.finishMissingAmount("B", "200")
@@ -205,12 +226,12 @@ TestCase {
         compare(form.amountB, "200")
         built = form.buildQuoteRequest()
         verify(built.ok)
-        compare(built.request.amountARaw, "200")
-        compare(built.request.amountBRaw, "300")
+        compare(built.request.amountA, "200")
+        compare(built.request.amountB, "300")
     }
 
     function test_missingPoolRoundsPairedRawAmounts() {
-        var form = createForm(rawAmountsContext())
+        var form = createForm(rawAmountTokens())
         form.priceAmountA = "15"
         form.priceAmountB = "10"
         form.flowState = flowState({
@@ -218,10 +239,10 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "missing_pool",
-            "minimumAmountARaw": "1",
-            "minimumAmountBRaw": "1",
-            "actualAmountARaw": "1",
-            "actualAmountBRaw": "1"
+            "minimumAmountA": "1",
+            "minimumAmountB": "1",
+            "actualAmountA": "1",
+            "actualAmountB": "1"
         })
         wait(0)
 
@@ -236,8 +257,8 @@ TestCase {
             compare(form.amountB, cases[i].paired)
             var built = form.buildQuoteRequest()
             verify(built.ok)
-            compare(built.request.amountARaw, cases[i].rawA)
-            compare(built.request.amountBRaw, cases[i].rawB)
+            compare(built.request.amountA, cases[i].rawA)
+            compare(built.request.amountB, cases[i].rawB)
         }
 
         form.finishMissingAmount("A", "1.1234567")
@@ -253,10 +274,10 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "missing_pool",
-            "minimumAmountARaw": "2000000",
-            "minimumAmountBRaw": "3",
-            "actualAmountARaw": "2000000",
-            "actualAmountBRaw": "3"
+            "minimumAmountA": "2000000",
+            "minimumAmountB": "3",
+            "actualAmountA": "2000000",
+            "actualAmountB": "3"
         })
         wait(0)
 
@@ -290,10 +311,10 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "missing_pool",
-            "minimumAmountARaw": "2000000",
-            "minimumAmountBRaw": "3",
-            "actualAmountARaw": "2000000",
-            "actualAmountBRaw": "3"
+            "minimumAmountA": "2000000",
+            "minimumAmountB": "3",
+            "actualAmountA": "2000000",
+            "actualAmountB": "3"
         })
         wait(0)
         var amountAInput = findChild(form, "tokenAAmountInput")
@@ -319,10 +340,10 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "missing_pool",
-            "minimumAmountARaw": "2000000",
-            "minimumAmountBRaw": "3",
-            "actualAmountARaw": "2000000",
-            "actualAmountBRaw": "3"
+            "minimumAmountA": "2000000",
+            "minimumAmountB": "3",
+            "actualAmountA": "2000000",
+            "actualAmountB": "3"
         }
         var form = createForm()
         form.flowState = flowState(quote)
@@ -330,22 +351,9 @@ TestCase {
         compare(form.amountA, "3")
 
         form.editMissingAmount("A", "2")
-        form.flowState = {
-            "quote": {
-                "status": "ok",
-                "tokenAId": tokenHigh,
-                "tokenBId": tokenLow,
-                "poolStatus": "missing_pool",
-                "minimumAmountARaw": "2000000",
-                "minimumAmountBRaw": "3",
-                "actualAmountARaw": "2000000",
-                "actualAmountBRaw": "3"
-            },
-            "contextLoading": false,
-            "quoteLoading": false,
-            "quoteStale": true,
-            "submitting": false
-        }
+        var staleState = flowState(quote)
+        staleState.quoteStale = true
+        form.flowState = staleState
         wait(0)
 
         compare(form.amountA, "2")
@@ -357,13 +365,13 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "active_pool",
-            "reserveARaw": "2",
-            "reserveBRaw": "10",
-            "maxAmountARaw": "4",
-            "maxAmountBRaw": "20",
+            "reserveA": "2",
+            "reserveB": "10",
+            "maxAmountA": "4",
+            "maxAmountB": "20",
             "errors": [{
                 "code": "amount_exceeds_balance",
-                "blockingFields": ["maxAmountARaw"]
+                "blockingFields": ["maxAmountA"]
             }]
         }
         var form = createForm()
@@ -378,7 +386,6 @@ TestCase {
 
         compare(form.fieldError("amountB"), "")
         compare(form.formErrorText(), "")
-        compare(form.accountPreview().length, 0)
     }
 
     function test_activePoolEditUsesDisplayReserveRatio() {
@@ -387,10 +394,10 @@ TestCase {
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "active_pool",
-            "reserveARaw": "2",
-            "reserveBRaw": "10",
-            "maxAmountARaw": "4",
-            "maxAmountBRaw": "20"
+            "reserveA": "2",
+            "reserveB": "10",
+            "maxAmountA": "4",
+            "maxAmountB": "20"
         }
         var form = createForm()
         form.flowState = flowState(quote)
@@ -411,8 +418,8 @@ TestCase {
 
         var built = form.buildQuoteRequest()
         verify(built.ok)
-        compare(built.request.maxAmountARaw, "1")
-        compare(built.request.maxAmountBRaw, "5")
+        compare(built.request.maxAmountA, "1")
+        compare(built.request.maxAmountB, "5")
 
         form.finishActiveAmount("B", "1.1234567")
         compare(form.amountB, "1.1234567")
@@ -421,16 +428,18 @@ TestCase {
 
     function test_activePoolEditRecoversAfterInvalidQuote() {
         var form = createForm()
+        // As in the app, the pool resolves before its first quote lands.
+        form.flowState = flowState(({}), true)
+        wait(0)
         form.flowState = flowState({
             "status": "ok",
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow,
             "poolStatus": "active_pool",
-            "poolFeeBps": 30,
-            "reserveARaw": "2",
-            "reserveBRaw": "10",
-            "maxAmountARaw": "4",
-            "maxAmountBRaw": "20"
+            "reserveA": "2",
+            "reserveB": "10",
+            "maxAmountA": "4",
+            "maxAmountB": "20"
         })
         wait(0)
 
@@ -441,17 +450,16 @@ TestCase {
             "code": "value_must_be_positive",
             "tokenAId": tokenHigh,
             "tokenBId": tokenLow
-        })
+        }, true)
         wait(0)
 
-        compare(form.poolFeeBps, 30)
         form.finishActiveAmount("B", "1")
         compare(form.amountA, "5")
 
         var built = form.buildQuoteRequest()
         verify(built.ok)
-        compare(built.request.maxAmountARaw, "1")
-        compare(built.request.maxAmountBRaw, "5")
+        compare(built.request.maxAmountA, "1")
+        compare(built.request.maxAmountB, "5")
     }
 
     function test_quoteStateChangeDoesNotRequestAnotherQuote() {
@@ -459,75 +467,63 @@ TestCase {
         quoteRequestedSpy.target = form
         quoteRequestedSpy.clear()
 
-        form.flowState = {
-            "quote": ({}),
-            "contextLoading": false,
-            "quoteLoading": true,
-            "quoteStale": true,
-            "submitting": false
-        }
+        var state = flowState(({}))
+        state.quoteLoading = true
+        state.quoteStale = true
+        form.flowState = state
         wait(0)
 
         compare(quoteRequestedSpy.count, 0)
     }
 
-    function test_existingPoolFeeCorrectionKeepsQuoteRequestValid() {
-        var form = createForm()
-        quoteRequestedSpy.target = form
-        quoteRequestedSpy.clear()
-
-        form.flowState = flowState({
-            "status": "error",
-            "code": "fee_tier_mismatch",
-            "tokenAId": tokenHigh,
-            "tokenBId": tokenLow,
-            "errors": [{
-                "code": "fee_tier_mismatch",
-                "details": { "poolFeeBps": "5" }
-            }]
-        })
-        wait(0)
-
-        compare(form.selectedFeeBps, 5)
-        compare(form.amountA, "")
-        compare(form.amountB, "")
-        compare(quoteRequestedSpy.count, 1)
-        verify(quoteRequestedSpy.signalArguments[0][1].ok)
-        compare(quoteRequestedSpy.signalArguments[0][1].request.maxAmountARaw, "5000000000")
-        compare(quoteRequestedSpy.signalArguments[0][1].request.maxAmountBRaw, "1000")
-    }
-
-    function test_contextFailureFinishesTokenResolution() {
+    function test_failedTokenResolutionReportsError() {
         var form = createForm()
         form.resolvingTokenId = tokenThird
         form.resolvingTokenSide = "A"
 
-        form.newPositionContext = {
-            "status": "error",
-            "code": "config_unavailable",
-            "tokens": []
-        }
-        form.finishTokenResolution(true)
+        form.failTokenResolution("token_definition_unreadable")
         wait(0)
 
         compare(form.resolvingTokenId, "")
         compare(form.resolvingTokenSide, "")
-        compare(form.tokenResolutionError, form.issueText("config_unavailable"))
+        compare(form.tokenResolutionError, form.issueText("token_definition_unreadable"))
+        compare(form.tokenResolutionErrorSide, "A")
     }
 
-    function test_staleContextDoesNotFinishNewerTokenResolution() {
+    function test_resolvedTokenIsSelected() {
+        var form = createForm()
+        form.tokens = readyTokens().concat([{
+            "definitionId": tokenThird,
+            "name": "Third",
+            "totalSupply": "1000000",
+            "balance": "100"
+        }])
+        form.resolvingTokenId = tokenThird
+        form.resolvingTokenSide = "B"
+
+        form.finishTokenResolution({
+            "definitionId": tokenThird,
+            "name": "Third",
+            "totalSupply": "1000000"
+        })
+        wait(0)
+
+        compare(form.resolvingTokenId, "")
+        compare(form.selectedTokenBId, tokenThird)
+        compare(form.tokenResolutionError, "")
+    }
+
+    function test_tokenListUpdateDoesNotFinishTokenResolution() {
         var form = createForm()
         form.resolvingTokenId = tokenThird
         form.resolvingTokenSide = "B"
 
-        form.newPositionContext = {
-            "status": "ready",
-            "tokens": [{
-                "definitionId": tokenLow,
-                "name": "Earlier token",
-                "selectable": true
-            }]
-        }
+        form.tokens = [{
+            "definitionId": tokenLow,
+            "name": "Earlier token",
+            "totalSupply": "1000000",
+            "balance": "1000"
+        }]
         wait(0)
 
         compare(form.resolvingTokenId, tokenThird)
@@ -539,58 +535,46 @@ TestCase {
         var form = createForm()
         form.amountA = "12"
         form.amountB = "34"
-        form.minimumAmountARaw = "12"
-        form.minimumAmountBRaw = "34"
-        form.confirmedPoolStatus = "active_pool"
+        form.minimumAmountA = "12"
+        form.minimumAmountB = "34"
 
-        form.newPositionContext = {
-            "status": "ready",
-            "tokens": [
-                {
-                    "definitionId": tokenHigh,
-                    "name": "High",
-                    "totalSupplyRaw": "1000000000000",
-                    "balanceRaw": "5000000000",
-                    "selectable": true
-                },
-                {
-                    "definitionId": tokenThird,
-                    "name": "Third",
-                    "totalSupplyRaw": "1000000",
-                    "balanceRaw": "100",
-                    "selectable": true
-                }
-            ]
-        }
+        form.tokens = [
+            {
+                "definitionId": tokenHigh,
+                "name": "High",
+                "totalSupply": "1000000000000",
+                "balance": "5000000000"
+            },
+            {
+                "definitionId": tokenThird,
+                "name": "Third",
+                "totalSupply": "1000000",
+                "balance": "100"
+            }
+        ]
         wait(0)
 
         compare(form.selectedTokenAId, "")
         compare(form.selectedTokenBId, tokenHigh)
         compare(form.amountA, "")
         compare(form.amountB, "")
-        compare(form.minimumAmountARaw, "")
-        compare(form.minimumAmountBRaw, "")
-        compare(form.confirmedPoolStatus, "")
+        compare(form.minimumAmountA, "")
+        compare(form.minimumAmountB, "")
     }
 
-    function test_networkFailurePreservesPairDraft() {
+    function test_refreshedTokenListKeepsPairDraft() {
         var form = createForm()
         form.amountA = "12"
         form.amountB = "34"
-        form.confirmedPoolStatus = "active_pool"
 
-        form.newPositionContext = {
-            "status": "network_mismatch",
-            "tokens": []
-        }
+        // A refresh (e.g. a wallet toggle) republishes the same tokens.
+        form.tokens = readyTokens()
         wait(0)
 
         compare(form.selectedTokenAId, tokenLow)
         compare(form.selectedTokenBId, tokenHigh)
         compare(form.amountA, "12")
         compare(form.amountB, "34")
-        compare(form.confirmedPoolStatus, "active_pool")
-        verify(form.contextBlocksForm())
     }
 
     function test_submittedBase58TransactionIdIsCopied() {

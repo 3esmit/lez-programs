@@ -13,11 +13,12 @@
 #include "rep_AmmUiBackend_source.h"
 
 #include "WalletAccountModel.h"
+#include "WalletController.h"
 
 class LogosAPI;
 struct LogosModules;
 class LogosWalletProvider;
-class WalletController;
+class RegistryLoader;
 
 // Source-side implementation of the AmmUiBackend .rep interface.
 // Inheriting from AmmUiBackendSimpleSource gives us the generated PROPs and
@@ -51,7 +52,9 @@ public slots:
     QString createNewDefault(QString password) override;
     QString createNew(QString configPath, QString storagePath, QString password) override;
     bool openExisting() override;
+    void cancelSync() override;
     void disconnectWallet() override;
+    bool setFeePayer(QString accountId) override;
 
     // AMM — all forwarded to the amm_module core module.
     QVariantMap resolvePoolAccount(QString defAHex, QString defBHex) override;
@@ -69,8 +72,10 @@ public slots:
     QString swapExactOutput(QString defAHex, QString defBHex, QString userInputHoldingHex,
                              QString userOutputHoldingHex, QString amountOutDecimal,
                              QString maxInDecimal, QString deadlineDecimal) override;
-    // Reads the token list from TOKENS_CONFIG app-side (like poolList reads
-    // AMM_POOLS_CONFIG) so the Swap UI's token picker is config-driven.
+    QVariantMap confirmedSwap(QVariantMap request) override;
+    // Current RegistryLoader token snapshot: local files, fetched registry, disk
+    // cache, or no source. See .rep tokenList() for precedence and trust limits;
+    // source-provided labels and ids are not checked against chain state here.
     QVariantList tokenList() override;
     // Create-pool preview (createPoolQuote, read-only) and submit (createPool). The caller
     // supplies lpHoldingId in the request — a fresh account it created via
@@ -83,10 +88,16 @@ public slots:
     // Add-liquidity submit. Forwards to the module; the flow supplies a fresh LP
     // holding in the request (the backend creates no wallet accounts here).
     QVariantMap addLiquidity(QVariantMap request) override;
+    // Read-only remove-liquidity preview (forwards to the module).
+    QVariantMap removeLiquidityQuote(QVariantMap request) override;
+    // Remove-liquidity submit. Forwards to the module; unlike create/add nothing fresh
+    // is created — the request names the existing LP holding to burn from and the two
+    // token holdings that receive the withdrawal.
+    QVariantMap removeLiquidity(QVariantMap request) override;
     // Lists the wallet's fungible token holdings for the account selector.
     QVariantList tokenHoldings() override;
-    // Reads the known-pools list from AMM_POOLS_CONFIG (app config JSON, read
-    // here rather than in the amm_module — pool discovery is an app detail).
+    // Current RegistryLoader pool snapshot; same sources and trust limits as
+    // tokenList(). This slot performs no file/network/chain read.
     QVariantList poolList() override;
     // The AMM's supported fee tiers (raw bps) for the fee selector.
     QVariantList feeTiers() override;
@@ -95,9 +106,22 @@ public slots:
     QVariantList resolveTokens() override;
     // Validates + persists a user-pasted custom token id (see the .rep).
     QVariantMap addCustomToken(QString tokenId) override;
+    // Re-loads the known-tokens / known-pools registry (bumps registryRevision).
+    void refreshRegistry() override;
+    // Persists the registry URL (global setting) and reloads the registry from it.
+    void saveRegistryUrl(QString url) override;
+    // Switches the active network (re-filters the loaded registry, no re-fetch).
+    void selectNetwork(QString id) override;
 
 private:
     void syncWalletState();
+    QVariantMap submitBlocked() const;
+    QVariantMap withFeePayer(QVariantMap request) const;
+    // The registry URL persisted as a global (per-user) QSettings value — the
+    // source RegistryLoader falls back to when AMM_REGISTRY_URL is unset. The
+    // getter returns "" when none is set.
+    QString loadRegistryUrlSetting() const;
+    void storeRegistryUrlSetting(const QString& url) const;
     // Persisted custom (user-pasted) token ids. Stored as a JSON array of id
     // strings at customTokenStorePath(); missing/unreadable ⇒ empty. The path is
     // CUSTOM_TOKEN_CONFIG if set, else a per-user app-data fallback.
@@ -108,12 +132,15 @@ private:
     LogosAPI* m_logosAPI;
     // Handle for the amm_module core module (resolvePool / swapExactInput /
     // resolveTokens). The module wraps the amm_ffi brain and
-    // reaches the shared wallet through its own logos_execution_zone dependency;
+    // reaches the shared wallet through its own lez_core dependency;
     // this backend keeps a thin LogosModules over the same LogosAPI as the
     // wallet provider so both resolve that one shared wallet instance.
     std::unique_ptr<LogosModules> m_logos;
     std::unique_ptr<LogosWalletProvider> m_wallet;
     std::unique_ptr<WalletController> m_walletController;
+    WalletUiState m_lastWalletState;
+    // Known-tokens / known-pools snapshot source (local files now; remote later).
+    std::unique_ptr<RegistryLoader> m_registry;
 };
 
 #endif // AMM_UI_BACKEND_H

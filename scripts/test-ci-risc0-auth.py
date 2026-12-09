@@ -26,7 +26,9 @@ checks = {
         workflow,
     )
     is not None,
-    "installer still invokes rzup": "/home/runner/.risc0/bin/rzup install" in action,
+    "installer still invokes rzup": re.search(
+        r'(?m)^\s*rzup=/home/runner/\.risc0/bin/rzup\n\s*"\$rzup" install$', action
+    ) is not None,
 }
 
 failed = [description for description, passed in checks.items() if not passed]

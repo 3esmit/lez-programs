@@ -16,14 +16,19 @@ TestCase {
         QtObject {
             property var poolListResult: [
                 {
-                    "tokenA": "TKA", "tokenB": "TKB", "feeBps": 5,
+                    "tokenA": "TKA", "tokenB": "TKB",
                     "tokenADefinitionId": "DEF_A", "tokenBDefinitionId": "DEF_B"
                 },
-                { "tokenA": "TKC", "tokenB": "TKA", "feeBps": 30 }
+                { "tokenA": "TKC", "tokenB": "TKA" }
             ]
 
             function poolList() {
                 return poolListResult
+            }
+
+            // The swap fee is instance-wide, read from the config (no longer per pool).
+            function configAccount() {
+                return { "status": "ok", "error": "", "swapFeeBps": 5 }
             }
         }
     }
@@ -50,6 +55,47 @@ TestCase {
         }
     }
 
+    Component {
+        id: detailBackendComponent
+        QtObject {
+            property bool isWalletOpen: false
+            property string poolError: ""
+            function resolvePoolAccount(a, b) { return { status: "error", error: poolError } }
+        }
+    }
+
+    Component {
+        id: detailPageComponent
+        Pages.PoolDetailPage { visible: false; width: 800; height: 600 }
+    }
+
+    function test_detailReportsPoolFailure_data() {
+        return [
+            { tag: "read", code: "pool_read_failed",
+              message: "Could not read the pool account. Check the connection and retry." },
+            { tag: "occupied", code: "pool_address_occupied",
+              message: "Another account occupies the pool address." },
+            { tag: "configuration", code: "bad_config",
+              message: "The AMM app configuration is invalid." }
+        ]
+    }
+
+    function test_detailReportsPoolFailure(data) {
+        var backend = createTemporaryObject(detailBackendComponent, testCase, { poolError: data.code })
+        var runtime = createTemporaryObject(runtimeComponent, testCase)
+        var page = createTemporaryObject(detailPageComponent, testCase, {
+            backend: backend,
+            runtime: runtime,
+            pool: { tokenADefinitionId: "A", tokenBDefinitionId: "B" }
+        })
+        verify(page)
+        page.loadPoolState()
+        compare(page.chainResolved, true)
+        compare(page.poolExists, false)
+        compare(page.poolError, data.message)
+        compare(page.canSwap, false)
+    }
+
     function test_rowsAreDrivenByBackendPoolList() {
         var backend = createTemporaryObject(backendComponent, testCase)
         var runtime = createTemporaryObject(runtimeComponent, testCase)
@@ -65,6 +111,8 @@ TestCase {
         // so adding entries to poolList() is all it takes to render more rows.
         compare(page.poolCount, 2)
         verify(page.feeLabel(5).endsWith("%"))
+        // The fee shown is the instance-wide config fee (swapFeeBps), not a per-pool value.
+        compare(page.swapFeeBps, 5)
 
         var list = findChild(page, "poolsList")
         var firstRow = findChild(page, "poolRow0")
@@ -95,7 +143,7 @@ TestCase {
         // it needs to resolve the pool — not just the displayed pair.
         compare(spy.count, 1)
         compare(spy.signalArguments[0][0].tokenA, "TKC")
-        compare(spy.signalArguments[0][0].feeBps, 30)
+        compare(spy.signalArguments[0][0].tokenB, "TKA")
 
         findChild(page, "poolRow0").activate()
         compare(spy.count, 2)

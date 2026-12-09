@@ -1,0 +1,22 @@
+{
+  "name": "AMM testnet registry",
+  "networks": [
+    {
+      "id": "testnet-legacy",
+      "name": "Testnet legacy",
+      "programIds": {
+        "amm": "cf93244a56a4bb974b72a5f5fa2fe68906709dd17ce422367baef195b57c1709",
+        "token": "14b3bc6cc129d0359f9595ba0f60a13e4a8df08ffe8eb1a83251c47abecc67a8",
+        "token_mint_authority": "1ea6d932d240e54e53682547e6d9f08a03a42bd9bbaa8e6b4a9974fc86d1e70e"
+      },
+      "ammConfigId": "3oDQXpmuyfELVo37HRdGY5QQCtpwrWxTPbQVkB9m3W8t"
+    }
+  ],
+  "tokens": [
+    { "network": "testnet-legacy", "symbol": "TKA", "name": "Token A", "definitionId": "642odmr8h1SYNkkeFeESuJ3wRWNUmJYY1Yi6KSdFs51s" },
+    { "network": "testnet-legacy", "symbol": "TKB", "name": "Token B", "definitionId": "5AyxKGHttD31qazmaRDqBM1eF2Yd8NzobZKw3dvdkguj" }
+  ],
+  "pools": [
+    { "network": "testnet-legacy", "tokenA": "TKA", "tokenB": "TKB", "poolId": "5HpRvWvLuGAT3jkYeDVv8fqpgThS7zgB8uHbgTX4Q92k", "tokenADefinitionId": "642odmr8h1SYNkkeFeESuJ3wRWNUmJYY1Yi6KSdFs51s", "tokenBDefinitionId": "5AyxKGHttD31qazmaRDqBM1eF2Yd8NzobZKw3dvdkguj" }
+  ]
+}

@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 
 #include "WalletProvider.h"
 
@@ -10,6 +11,9 @@ class QTimer;
 class WalletAccountModel;
 
 struct WalletUiState {
+    // Changes on connection lifecycle and observed account-identity changes.
+    // The shared core exposes no notification for unobserved external restores.
+    quint64 sessionRevision = 0;
     bool isWalletOpen = false;
     bool walletExists = false;
     QString configPath;
@@ -17,8 +21,23 @@ struct WalletUiState {
     QString walletHome;
     int lastSyncedBlock = 0;
     int currentBlockHeight = 0;
+    bool syncProgressKnown = false;
+    int syncCurrentBlock = 0;
+    int syncTargetBlock = 0;
+    int syncRemainingBlocks = 0;
+    bool initialSync = false;
     QString sequencerAddress;
     bool sequencerReachable = true;
+    // The funded public account that pays transaction fees (LEZ charges public
+    // transactions). Empty when the wallet is closed or no account is funded.
+    QString feePayerId;
+    QString syncStatus = QStringLiteral("closed");
+    QString syncError;
+
+    bool canSubmit() const
+    {
+        return isWalletOpen && !initialSync;
+    }
 };
 
 class WalletController final : public QObject {
@@ -38,11 +57,15 @@ public:
     QString createAccount(bool isPublic);
     void refresh();
     QString balance(const QString& accountId, bool isPublic);
+    // Selects the fee payer; only a funded public wallet account is accepted.
+    // The choice persists per app across restarts.
+    bool setFeePayer(const QString& accountId);
     QString createDefaultWallet(const QString& password);
     QString createWallet(const QString& configPath,
                          const QString& storagePath,
                          const QString& password);
     bool open();
+    void cancelSync();
     void disconnect();
 
 signals:
@@ -54,7 +77,13 @@ private:
     QString defaultStoragePath() const;
 
     void openOnStartup();
-    void applySnapshot(const WalletSnapshot& snapshot);
+    bool beginOpen(const QString& config, const QString& storage);
+    void applySnapshot(const WalletSnapshot& snapshot, bool newSession = false);
+    void selectFeePayer(const QVector<WalletAccount>& accounts);
+    void applySyncProgress(const WalletSyncProgress& progress);
+    void refreshSnapshot();
+    void pollSnapshot();
+    void scheduleSnapshotPoll(bool retry);
     void checkReachability();
 
     WalletProvider& m_wallet;
@@ -63,5 +92,12 @@ private:
     WalletAccountModel* m_accountModel;
     QNetworkAccessManager* m_network;
     QTimer* m_reachabilityTimer;
+    QTimer* m_snapshotPollTimer;
+    int m_snapshotRetryDelayMs = 1000;
+    int m_refreshFailures = 0;
+    bool m_refreshInFlight = false;
     bool m_started = false;
+    QVector<WalletAccount> m_accounts;
+    QStringList m_accountIdentities;
+    quint64 m_operationGeneration = 0;
 };

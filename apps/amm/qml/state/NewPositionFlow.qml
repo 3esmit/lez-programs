@@ -46,15 +46,23 @@ QtObject {
         onTriggered: root.requestQuoteNow(root.quoteSerial)
     }
 
-    onWalletStateReadyChanged: root.invalidateQuote()
+    onWalletStateReadyChanged: {
+        root.invalidateQuote()
+        if (root.walletStateReady)
+            Qt.callLater(root.refreshQuoteIfReady)
+    }
 
     onActiveChanged: {
-        if (!root.active)
-            return
-        Qt.callLater(function() {
-            if (root.active && root.walletStateReady)
-                root.quoteRefreshRequested(true)
-        })
+        root.invalidateQuote()
+        if (root.active)
+            Qt.callLater(root.refreshQuoteIfReady)
+    }
+
+    function refreshQuoteIfReady() {
+        // Coalesce activation and wallet recovery after all bindings have settled.
+        if (root.active && root.walletStateReady && root.quoteStale
+                && !root.quoteLoading && !root.submitting)
+            root.quoteRefreshRequested(true)
     }
 
     function scheduleQuote(immediate, quoteRequest) {
@@ -97,7 +105,8 @@ QtObject {
                     return
                 }
                 // A status:"error" result is EITHER the normal "no pool yet" case (error
-                // "no_pool") or a hard failure (no_program_bin, amm_not_initialized, bad_config).
+                // "no_pool") or a hard failure (no_program_bin, amm_not_initialized, bad_config,
+                // pool_read_failed, pool_address_occupied).
                 // Only the former is a create-pool signal; surface any other pool.error as a quote
                 // error instead of masking it as a create quote (which would enable the wrong flow).
                 var poolError = pool ? String(pool.error || "") : ""
@@ -129,8 +138,8 @@ QtObject {
         root.runtime.watch(root.backend.addLiquidityQuote({
             "tokenAId": built.request.tokenAId,
             "tokenBId": built.request.tokenBId,
-            "maxAmountARaw": built.request.maxAmountARaw,
-            "maxAmountBRaw": built.request.maxAmountBRaw,
+            "maxAmountA": built.request.maxAmountA,
+            "maxAmountB": built.request.maxAmountB,
             "slippageBps": built.request.slippageBps
         }),
             function(quote) {
@@ -187,32 +196,34 @@ QtObject {
             "status": "ok",
             "tokenAId": built.request.tokenAId,
             "tokenBId": built.request.tokenBId,
-            "actualAmountARaw": String(quote.actualAmountARaw || "0"),
-            "actualAmountBRaw": String(quote.actualAmountBRaw || "0"),
-            "minimumAmountARaw": String(quote.minimumAmountARaw || "0"),
-            "minimumAmountBRaw": String(quote.minimumAmountBRaw || "0"),
-            "expectedLpRaw": String(quote.expectedLpRaw || "0"),
-            "lockedLpRaw": String(quote.lockedLpRaw || "0"),
-            "priceRaw": String(quote.priceRaw || "0")
+            "actualAmountA": String(quote.actualAmountA || "0"),
+            "actualAmountB": String(quote.actualAmountB || "0"),
+            "minimumAmountA": String(quote.minimumAmountA || "0"),
+            "minimumAmountB": String(quote.minimumAmountB || "0"),
+            "expectedLp": String(quote.expectedLp || "0"),
+            "lockedLp": String(quote.lockedLp || "0"),
+            "price": String(quote.price || "0")
         }
     }
 
     // Maps addLiquidityQuote + the pool read into the quote shape NewPositionForm reads for an
     // active pool. Amounts/reserves are in the request's (canonical) order, matching the form's
-    // displayIsCanonical mapping; minimumLpRaw is the slippage floor the module computed.
+    // displayIsCanonical mapping; minimumLp is the slippage floor the module computed.
     function assembleAddQuote(built, pool, quote) {
         return {
             "status": "ok",
             "tokenAId": built.request.tokenAId,
             "tokenBId": built.request.tokenBId,
-            "actualAmountARaw": String(quote.amountARaw || "0"),
-            "actualAmountBRaw": String(quote.amountBRaw || "0"),
-            "expectedLpRaw": String(quote.expectedLpRaw || "0"),
-            "minimumLpRaw": String(quote.minimumLpRaw || "0"),
-            "reserveARaw": String(pool.reserveA || "0"),
-            "reserveBRaw": String(pool.reserveB || "0"),
-            "poolFeeBps": pool.feeBps,
-            "priceRaw": String(quote.priceRaw || "0")
+            "actualAmountA": String(quote.amountA || "0"),
+            "actualAmountB": String(quote.amountB || "0"),
+            "expectedLp": String(quote.expectedLp || "0"),
+            "minimumLp": String(quote.minimumLp || "0"),
+            "reserveA": String(pool.reserveA || "0"),
+            "reserveB": String(pool.reserveB || "0"),
+            "price": String(quote.price || "0"),
+            // The pool's LP token (base58, matching the holdings' definitionId) so the form
+            // can offer the wallet's existing LP holdings as the mint destination.
+            "lpDefinitionId": String(quote.lpDefinitionId || "")
         }
     }
 
@@ -222,17 +233,19 @@ QtObject {
         root.submitting = true
         root.flowErrorCode = ""
 
-        if (!root.backend || root.runtime === null) {
+        if (!root.backend || root.runtime === null
+                || !root.backend.isWalletOpen
+                || root.backend.walletStateReady !== true) {
             root.finishSubmitFailure(root.quoteError("wallet_unavailable"))
             return
         }
 
-        // Route by pool state: creation (priceRaw is set only on the missing-pool
+        // Route by pool state: creation (price is set only on the missing-pool
         // path) goes through createPool; the active-pool branch through addLiquidity. Both
         // mint a fresh LP holding then submit via the lean module ops (hex ids,
         // caller-provided accounts). Quoting for both branches is now on the lean ops
         // (createPoolQuote / addLiquidityQuote), routed by resolvePool in requestQuoteNow.
-        if (snapshot.request.priceRaw !== undefined)
+        if (snapshot.request.price !== undefined)
             root.createPool(snapshot)
         else
             root.addLiquidity(snapshot)
@@ -242,6 +255,12 @@ QtObject {
     // holding, so the caller provides a fresh account: create one, then submit. No
     // confirmation poll yet (transactionStatus is pending an upstream dependency).
     function createPool(snapshot) {
+        // If the user picked an existing LP holding, mint straight into it; otherwise create a
+        // fresh account first. Create-pool has no existing LP, so it always takes the fresh path.
+        if (!snapshot.createLpNew && String(snapshot.lpHoldingId || "").length > 0) {
+            root.submitCreatePool(snapshot, String(snapshot.lpHoldingId))
+            return
+        }
         root.runtime.watch(root.backend.createAccountPublic(),
             function(lpId) {
                 if (!lpId || String(lpId).length === 0) {
@@ -262,9 +281,8 @@ QtObject {
             "holdingAId": snapshot.holdingAId,
             "holdingBId": snapshot.holdingBId,
             "lpHoldingId": lpHoldingId,
-            "amountARaw": snapshot.request.amountARaw,
-            "amountBRaw": snapshot.request.amountBRaw,
-            "feeBps": snapshot.request.feeBps,
+            "amountA": snapshot.request.amountA,
+            "amountB": snapshot.request.amountB,
             // u64-max sentinel = no deadline, same as the swap submits.
             "deadlineMs": "18446744073709551615"
         }
@@ -289,11 +307,15 @@ QtObject {
             })
     }
 
-    // Add liquidity to an existing pool via the new addLiquidity op. Like createPool a fresh
-    // LP holding receives the minted LP, so create one then submit. The submit reuses the
-    // addLiquidityQuote result (maxAmounts + minimumLpRaw) carried on the snapshot. No
-    // confirmation poll yet.
+    // Add liquidity to an existing pool via the addLiquidity op. The minted LP goes to the
+    // holding the user chose (createLpNew=false), consolidating an existing position — or to a
+    // fresh account when they opt to create one. The submit reuses the addLiquidityQuote result
+    // (maxAmounts + minimumLp) carried on the snapshot. No confirmation poll yet.
     function addLiquidity(snapshot) {
+        if (!snapshot.createLpNew && String(snapshot.lpHoldingId || "").length > 0) {
+            root.submitAddLiquidity(snapshot, String(snapshot.lpHoldingId))
+            return
+        }
         root.runtime.watch(root.backend.createAccountPublic(),
             function(lpId) {
                 if (!lpId || String(lpId).length === 0) {
@@ -314,9 +336,9 @@ QtObject {
             "holdingAId": snapshot.holdingAId,
             "holdingBId": snapshot.holdingBId,
             "lpHoldingId": lpHoldingId,
-            "maxAmountARaw": snapshot.request.maxAmountARaw,
-            "maxAmountBRaw": snapshot.request.maxAmountBRaw,
-            "minLpRaw": snapshot.minLpRaw,
+            "maxAmountA": snapshot.request.maxAmountA,
+            "maxAmountB": snapshot.request.maxAmountB,
+            "minLp": snapshot.minLp,
             // u64-max sentinel = no deadline, same as the swap submits.
             "deadlineMs": "18446744073709551615"
         }

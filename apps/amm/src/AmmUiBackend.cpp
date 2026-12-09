@@ -10,116 +10,31 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QPointer>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
 
 #include "LogosWalletProvider.h"
+#include "RegistryLoader.h"
+#include "SwapConfirmation.h"
 #include "WalletController.h"
 #include "logos_api.h"
 #include "logos_sdk.h"
 
 namespace {
-    // Absolute path to the JSON known-pools config consumed by poolList().
-    // Mirrors TOKENS_CONFIG for the token list; produced by the AMM testnet
-    // setup script (apps/amm/tests/testnet/setup-amm-testnet.sh).
-    constexpr char POOLS_CONFIG_ENV[] = "AMM_POOLS_CONFIG";
+// Global (per-user) settings store, shared with WalletController's scope
+// (QSettings("Logos", "AmmUI")). The registry URL is a per-user setting, not
+// per-wallet, so it lives here rather than in the wallet home.
+const char SETTINGS_ORG[] = "Logos";
+const char SETTINGS_APP[] = "AmmUI";
+const char REGISTRY_URL_KEY[] = "registryUrl";
 
-    // Parses the AMM_POOLS_CONFIG JSON file into the QVariantList the Pools UI
-    // renders. Fails soft (empty list) when the env var is unset, the file is
-    // unreadable, or the payload is not a JSON array — one malformed entry is
-    // skipped rather than dropping the whole list. tokenA/tokenB (display
-    // symbols) and a numeric feeBps are required; the id fields pass through
-    // when present so the entry can later be resolved on-chain.
-    QVariantList readPoolsConfig()
-    {
-        QVariantList out;
-
-        const QString path = qEnvironmentVariable(POOLS_CONFIG_ENV);
-        if (path.isEmpty())
-            return out;
-
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-            return out;
-
-        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
-        if (!doc.isArray())
-            return out;
-
-        for (const QJsonValue& entry : doc.array()) {
-            if (!entry.isObject())
-                continue;
-            const QJsonObject obj = entry.toObject();
-
-            const QString tokenA = obj.value(QStringLiteral("tokenA")).toString();
-            const QString tokenB = obj.value(QStringLiteral("tokenB")).toString();
-            const QJsonValue feeBps = obj.value(QStringLiteral("feeBps"));
-            if (tokenA.isEmpty() || tokenB.isEmpty() || !feeBps.isDouble())
-                continue;
-
-            QVariantMap pool;
-            pool.insert(QStringLiteral("tokenA"), tokenA);
-            pool.insert(QStringLiteral("tokenB"), tokenB);
-            pool.insert(QStringLiteral("feeBps"), feeBps.toInt());
-            pool.insert(QStringLiteral("poolId"),
-                        obj.value(QStringLiteral("poolId")).toString());
-            pool.insert(QStringLiteral("tokenADefinitionId"),
-                        obj.value(QStringLiteral("tokenADefinitionId")).toString());
-            pool.insert(QStringLiteral("tokenBDefinitionId"),
-                        obj.value(QStringLiteral("tokenBDefinitionId")).toString());
-            out.append(pool);
-        }
-        return out;
-    }
-
-    // Absolute path to the JSON token-list config consumed by tokenList().
-    constexpr char TOKENS_CONFIG_ENV[] = "TOKENS_CONFIG";
-
-    // Parses the TOKENS_CONFIG JSON file into the QVariantList the Swap token
-    // picker renders. Same fail-soft, skip-malformed-entry behavior as
-    // readPoolsConfig(). symbol/name are display; definitionId/holding are the
-    // token's account ids and pass through as configured (base58 or hex) — the
-    // module methods normalize to hex at their boundary. decimals must be a
-    // non-negative integer (a wrong value would misrender amounts).
-    QVariantList readTokensConfig()
-    {
-        QVariantList out;
-
-        const QString path = qEnvironmentVariable(TOKENS_CONFIG_ENV);
-        if (path.isEmpty())
-            return out;
-
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-            return out;
-
-        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
-        if (!doc.isArray())
-            return out;
-
-        for (const QJsonValue& entry : doc.array()) {
-            if (!entry.isObject())
-                continue;
-            const QJsonObject obj = entry.toObject();
-
-            const QString definitionId = obj.value(QStringLiteral("definitionId")).toString();
-            const QString holding = obj.value(QStringLiteral("holding")).toString();
-            const QJsonValue decimals = obj.value(QStringLiteral("decimals"));
-            if (definitionId.isEmpty() || holding.isEmpty() || !decimals.isDouble())
-                continue;
-
-            QVariantMap token;
-            token.insert(QStringLiteral("symbol"), obj.value(QStringLiteral("symbol")).toString());
-            token.insert(QStringLiteral("name"), obj.value(QStringLiteral("name")).toString());
-            token.insert(QStringLiteral("definitionId"), definitionId);
-            token.insert(QStringLiteral("holding"), holding);
-            token.insert(QStringLiteral("decimals"), decimals.toInt());
-            out.append(token);
-        }
-        return out;
-    }
+bool walletReady(const AmmUiBackend& backend)
+{
+    return backend.isWalletOpen() && backend.walletStateReady();
 }
-
+}
 
 AmmUiBackend::AmmUiBackend(LogosAPI* logosAPI, QObject* parent)
     : AmmUiBackendSimpleSource(parent),
@@ -127,19 +42,50 @@ AmmUiBackend::AmmUiBackend(LogosAPI* logosAPI, QObject* parent)
       m_logos(std::make_unique<LogosModules>(m_logosAPI)),
       m_wallet(std::make_unique<LogosWalletProvider>(m_logosAPI)),
       m_walletController(std::make_unique<WalletController>(
-          *m_wallet, QStringLiteral("AmmUI")))
+          *m_wallet, QStringLiteral("AmmUI"))),
+      m_registry(std::make_unique<RegistryLoader>())
 {
     setWalletStateReady(false);
 
+    // Whenever the known-tokens / known-pools snapshot refreshes: adopt the active
+    // network's AMM program id on the module (empty ⇒ falls back to AMM_PROGRAM_ID)
+    // so ops target that network without an env var, then bump registryRevision so QML
+    // replicas re-fetch tokenList()/poolList()/resolveTokens().
+    connect(m_registry.get(), &RegistryLoader::changed, this, [this]() {
+        setSwapContextRevision(swapContextRevision() + 1);
+        m_logos->amm_module.setAmmProgramId(QVariantMap{
+            {QStringLiteral("ammProgramId"), m_registry->activeAmmProgramId()}});
+        // Point ops at the active network's AMM instance by its config-PDA id
+        // (empty ⇒ the module falls back to AMM_CONFIG_ID).
+        m_logos->amm_module.setConfigId(QVariantMap{
+            {QStringLiteral("configId"), m_registry->activeAmmConfigId()}});
+        setNetworks(m_registry->networks());
+        setActiveNetwork(m_registry->activeNetwork());
+        setRegistryRevision(m_registry->revision());
+    });
+
+    connect(m_registry.get(), &RegistryLoader::statusChanged, this, [this]() {
+        setRegistryStatus(m_registry->status());
+    });
+    setRegistryStatus(m_registry->status());
+
+    // Seed the configured registry URL from the persisted global setting so the
+    // first refresh() and the config field both see it (AMM_REGISTRY_URL overrides).
+    const QString configuredUrl = loadRegistryUrlSetting();
+    setRegistryUrl(configuredUrl);
+    m_registry->setConfiguredUrl(configuredUrl);
+
     connect(m_walletController.get(), &WalletController::stateChanged,
             this, &AmmUiBackend::syncWalletState);
-    // Publishes an initial "loading" context (walletStateReady is still false,
-    // so it does not yet reach the module).
     syncWalletState();
     m_walletController->start();
     QTimer::singleShot(0, this, [this]() {
         setWalletStateReady(true);
         syncWalletState();
+        // Load the registry once the event loop is running (the remote source
+        // fetches asynchronously). The changed() handler adopts the selected
+        // network's program id on the module.
+        m_registry->refresh();
     });
 }
 
@@ -152,36 +98,42 @@ WalletAccountModel* AmmUiBackend::accountModel() const
 
 QString AmmUiBackend::createNewDefault(QString password)
 {
-    setWalletStateReady(false);
+    const QPointer<AmmUiBackend> guard(this);
     const QString mnemonic = m_walletController->createDefaultWallet(password);
-    setWalletStateReady(true);
+    if (!guard)
+        return {};
     syncWalletState();
     return mnemonic;
 }
 
 QString AmmUiBackend::createNew(QString configPath, QString storagePath, QString password)
 {
-    setWalletStateReady(false);
+    const QPointer<AmmUiBackend> guard(this);
     const QString mnemonic =
         m_walletController->createWallet(configPath, storagePath, password);
-    setWalletStateReady(true);
+    if (!guard)
+        return {};
     syncWalletState();
     return mnemonic;
 }
 
 bool AmmUiBackend::openExisting()
 {
-    setWalletStateReady(false);
     const bool opened = m_walletController->open();
-    setWalletStateReady(true);
     syncWalletState();
     return opened;
+}
+
+void AmmUiBackend::cancelSync()
+{
+    m_walletController->cancelSync();
+    syncWalletState();
 }
 
 void AmmUiBackend::disconnectWallet()
 {
     m_walletController->disconnect();
-    setWalletStateReady(true);
+    syncWalletState();
 }
 
 QString AmmUiBackend::createAccountPublic()
@@ -213,6 +165,14 @@ void AmmUiBackend::syncWalletState()
 {
     const WalletUiState& state = m_walletController->state();
 
+    setWalletStateReady(state.syncStatus == QStringLiteral("ready")
+                        || state.syncStatus == QStringLiteral("closed")
+                        || (state.isWalletOpen && !state.initialSync));
+    if (SwapConfirmation::walletContextChanged(m_lastWalletState, state)) {
+        setSwapContextRevision(swapContextRevision() + 1);
+    }
+    m_lastWalletState = state;
+
     setIsWalletOpen(state.isWalletOpen);
     setWalletExists(state.walletExists);
     setConfigPath(state.configPath);
@@ -222,6 +182,41 @@ void AmmUiBackend::syncWalletState()
     setCurrentBlockHeight(state.currentBlockHeight);
     setSequencerAddr(state.sequencerAddress);
     setSequencerReachable(state.sequencerReachable);
+    setFeePayerId(state.feePayerId);
+    setSyncError(state.syncError);
+    setSyncStatus(state.syncStatus);
+    setInitialSync(state.initialSync);
+    setSyncProgressKnown(state.syncProgressKnown);
+    setSyncCurrentBlock(state.syncCurrentBlock);
+    setSyncTargetBlock(state.syncTargetBlock);
+    setSyncRemainingBlocks(state.syncRemainingBlocks);
+}
+
+bool AmmUiBackend::setFeePayer(QString accountId)
+{
+    return m_walletController->setFeePayer(accountId);
+}
+
+// Every submit needs this app's wallet open (its lock is authoritative even though the
+// shared wallet may remain open elsewhere) and a funded fee payer, since LEZ charges
+// public transactions. Empty when clear to submit.
+QVariantMap AmmUiBackend::submitBlocked() const
+{
+    const QString error = !walletReady(*this) ? QStringLiteral("wallet_unavailable")
+        : m_walletController->state().feePayerId.isEmpty() ? QStringLiteral("fee_payer_required")
+        : QString();
+    if (error.isEmpty())
+        return {};
+    return QVariantMap {
+        { QStringLiteral("status"), QStringLiteral("error") },
+        { QStringLiteral("error"), error },
+    };
+}
+
+QVariantMap AmmUiBackend::withFeePayer(QVariantMap request) const
+{
+    request.insert(QStringLiteral("feePayerId"), m_walletController->state().feePayerId);
+    return request;
 }
 
 QVariantMap AmmUiBackend::resolvePoolAccount(QString defAHex, QString defBHex)
@@ -238,35 +233,26 @@ QVariantMap AmmUiBackend::transferOwnership(QVariantMap request)
 {
     // Submit guard — this app's wallet-open state is authoritative even though the shared
     // wallet may remain open elsewhere (same guard as createPool / the swaps).
-    if (!isWalletOpen())
-        return QVariantMap {
-            { QStringLiteral("status"), QStringLiteral("error") },
-            { QStringLiteral("error"), QStringLiteral("wallet_unavailable") },
-        };
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
 
     // No balance refresh — transferring admin authority doesn't touch token balances.
-    return m_logos->amm_module.transferOwnership(request);
+    return m_logos->amm_module.transferOwnership(withFeePayer(request));
 }
 
 QVariantMap AmmUiBackend::createPriceObservations(QVariantMap request)
 {
-    if (!isWalletOpen())
-        return QVariantMap {
-            { QStringLiteral("status"), QStringLiteral("error") },
-            { QStringLiteral("error"), QStringLiteral("wallet_unavailable") },
-        };
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
     // Oracle setup doesn't touch token balances — no refresh.
-    return m_logos->amm_module.createPriceObservations(request);
+    return m_logos->amm_module.createPriceObservations(withFeePayer(request));
 }
 
 QVariantMap AmmUiBackend::createOraclePriceAccount(QVariantMap request)
 {
-    if (!isWalletOpen())
-        return QVariantMap {
-            { QStringLiteral("status"), QStringLiteral("error") },
-            { QStringLiteral("error"), QStringLiteral("wallet_unavailable") },
-        };
-    return m_logos->amm_module.createOraclePriceAccount(request);
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
+    return m_logos->amm_module.createOraclePriceAccount(withFeePayer(request));
 }
 
 QString AmmUiBackend::swapExactInput(QString defAHex, QString defBHex, QString userInputHoldingHex,
@@ -274,16 +260,17 @@ QString AmmUiBackend::swapExactInput(QString defAHex, QString defBHex, QString u
                                       QString minOutDecimal, QString deadlineDecimal)
 {
     // This app's connected state is the authoritative submit guard. disconnectWallet()
-    // only locks this UI and leaves the shared logos_execution_zone wallet open (another
+    // only locks this UI and leaves the shared lez_core wallet open (another
     // app may keep it open, or this app opened-then-disconnected), and the QML submit path
     // doesn't check isWalletOpen — so without this a swap could sign/submit while the UI
     // shows "Connect".
-    if (!isWalletOpen())
+    if (!walletReady(*this) || m_walletController->state().feePayerId.isEmpty())
         return {};
 
     const QString txHash = m_logos->amm_module.swapExactInput(
         defAHex, defBHex, userInputHoldingHex, userOutputHoldingHex,
-        amountInDecimal, minOutDecimal, deadlineDecimal);
+        amountInDecimal, minOutDecimal, deadlineDecimal,
+        m_walletController->state().feePayerId);
     if (!txHash.isEmpty())
         refreshBalances();
     return txHash;
@@ -312,26 +299,83 @@ QString AmmUiBackend::swapExactOutput(QString defAHex, QString defBHex, QString 
                                        QString userOutputHoldingHex, QString amountOutDecimal,
                                        QString maxInDecimal, QString deadlineDecimal)
 {
-    // Same connected-state submit guard as swapExactInput — this app's lock is
+    // Same synchronized-state submit guard as swapExactInput — this app's lock is
     // authoritative even though the shared wallet may remain open elsewhere.
-    if (!isWalletOpen())
+    if (!walletReady(*this) || m_walletController->state().feePayerId.isEmpty())
         return {};
 
     const QString txHash = m_logos->amm_module.swapExactOutput(
         defAHex, defBHex, userInputHoldingHex, userOutputHoldingHex,
-        amountOutDecimal, maxInDecimal, deadlineDecimal);
+        amountOutDecimal, maxInDecimal, deadlineDecimal,
+        m_walletController->state().feePayerId);
     if (!txHash.isEmpty())
         refreshBalances();
     return txHash;
 }
 
+QVariantMap AmmUiBackend::confirmedSwap(QVariantMap request)
+{
+    return SwapConfirmation::submit(request, swapContextRevision(), walletReady(*this),
+        [this](const SwapConfirmation::Request& confirmed) {
+            if (confirmed.mode == QStringLiteral("swap-exact-input")) {
+                return swapExactInput(confirmed.input, confirmed.output,
+                    confirmed.inputHolding, confirmed.outputHolding,
+                    confirmed.amount, confirmed.bound, confirmed.deadline);
+            }
+            return swapExactOutput(confirmed.input, confirmed.output,
+                confirmed.inputHolding, confirmed.outputHolding,
+                confirmed.amount, confirmed.bound, confirmed.deadline);
+        });
+}
+
 QVariantList AmmUiBackend::tokenList()
 {
-    // Config-driven token list, read straight from TOKENS_CONFIG (like poolList
-    // reads AMM_POOLS_CONFIG). Token discovery is an app concern, so this stays
-    // in the backend rather than the amm_module; the swap/quote module methods
-    // normalize the ids (base58 or hex) at their boundary.
-    return readTokensConfig();
+    // Read the already-published RegistryLoader snapshot, not its source. Local
+    // files, fetched registry and disk cache share this path; metadata is not
+    // checked against chain state here. See the .rep for precedence/trust limits.
+    // QML re-fetches this snapshot when registryRevision changes.
+    return m_registry->tokens();
+}
+
+void AmmUiBackend::refreshRegistry()
+{
+    // Manual re-load of the known-tokens/known-pools source. The loader bumps
+    // registryRevision and the UI re-fetches the lists.
+    m_registry->refresh();
+}
+
+void AmmUiBackend::selectNetwork(QString id)
+{
+    // The loader re-filters the loaded registry and emits changed(), which adopts
+    // the new program id, updates activeNetwork, and bumps registryRevision.
+    m_registry->selectNetwork(id);
+}
+
+void AmmUiBackend::saveRegistryUrl(QString url)
+{
+    // Persist the user's registry URL (global setting), publish it to the config
+    // field, and re-load from it. AMM_REGISTRY_URL still overrides on refresh().
+    const QString trimmed = url.trimmed();
+    storeRegistryUrlSetting(trimmed);
+    setRegistryUrl(trimmed);
+    m_registry->setConfiguredUrl(trimmed);
+    m_registry->refresh();
+}
+
+QString AmmUiBackend::loadRegistryUrlSetting() const
+{
+    return QSettings(QString::fromLatin1(SETTINGS_ORG), QString::fromLatin1(SETTINGS_APP))
+        .value(QString::fromLatin1(REGISTRY_URL_KEY))
+        .toString();
+}
+
+void AmmUiBackend::storeRegistryUrlSetting(const QString& url) const
+{
+    QSettings settings(QString::fromLatin1(SETTINGS_ORG), QString::fromLatin1(SETTINGS_APP));
+    if (url.isEmpty())
+        settings.remove(QString::fromLatin1(REGISTRY_URL_KEY));
+    else
+        settings.setValue(QString::fromLatin1(REGISTRY_URL_KEY), url);
 }
 
 QVariantMap AmmUiBackend::createPoolQuote(QVariantMap request)
@@ -348,20 +392,26 @@ QVariantMap AmmUiBackend::addLiquidityQuote(QVariantMap request)
     return m_logos->amm_module.addLiquidityQuote(request);
 }
 
+QVariantMap AmmUiBackend::removeLiquidityQuote(QVariantMap request)
+{
+    // Read-only remove-liquidity preview — no wallet guard, mirroring the add quote.
+    // The module reads the pool and runs the guest's floor(reserve*lp/supply) math.
+    return m_logos->amm_module.removeLiquidityQuote(request);
+}
+
 QVariantList AmmUiBackend::tokenHoldings()
 {
     // Read-only list of the wallet's token holdings for the account selector. Gated
-    // by this app's wallet-open state (a closed wallet has nothing to list).
-    return m_logos->amm_module.tokenHoldings(isWalletOpen());
+    // by this app's synchronized wallet state (a closed wallet has nothing to list).
+    return m_logos->amm_module.tokenHoldings(walletReady(*this));
 }
 
 QVariantList AmmUiBackend::poolList()
 {
-    // Config-driven known pools. Read straight from AMM_POOLS_CONFIG on every
-    // call (the UI fetches this once on load); adding more pairs is a config
-    // edit, no app change. Pool discovery is an app concern, so this stays in
-    // the backend rather than the amm_module.
-    return readPoolsConfig();
+    // Read the already-published RegistryLoader snapshot, with the same sources
+    // and trust limits as tokenList(). Pool labels and ids are source-provided;
+    // this slot performs no file/network/chain read.
+    return m_registry->pools();
 }
 
 QVariantList AmmUiBackend::feeTiers()
@@ -373,15 +423,15 @@ QVariantList AmmUiBackend::feeTiers()
 
 QVariantList AmmUiBackend::resolveTokens()
 {
-    // The app owns the token set: the configured tokens (TOKENS_CONFIG) and the user's
+    // The app owns the token set: the current registry token snapshot and the user's
     // persisted custom ids — the same "known list" shape the swap side shows. Tokens the
     // wallet merely holds are NOT auto-listed here; to provide liquidity with an unlisted
     // token the user adds it by id (addCustomToken). The module still annotates
     // holdingId/balance for whichever of these ids the wallet does hold.
-    const bool wallet_open = isWalletOpen();
+    const bool wallet_open = walletReady(*this);
 
     QVariantList ids;
-    const QVariantList configured = readTokensConfig();
+    const QVariantList configured = m_registry->tokens();
     for (const QVariant& entry : configured) {
         const QString id = entry.toMap().value(QStringLiteral("definitionId")).toString();
         if (!id.isEmpty())
@@ -396,7 +446,7 @@ QVariantList AmmUiBackend::resolveTokens()
     QVariantList rows = m_logos->amm_module.resolveTokens(request, wallet_open);
 
     // The module resolves on-chain fields (definitionId/name/holding/balance) but
-    // not the UI-only `symbol`, which lives in TOKENS_CONFIG. Re-attach it here so
+    // not the source-provided UI-only `symbol` in the registry snapshot. Re-attach it so
     // the liquidity token picker derives the same colored avatars as the swap side
     // (TokenVisuals derives color/letter from the symbol). Custom ids not in the
     // config keep no symbol; the picker falls back to the name for those.
@@ -432,7 +482,7 @@ QVariantMap AmmUiBackend::addCustomToken(QString tokenId)
     // real fungible token (a non-fungible / unreadable id yields no row).
     QVariantMap probe;
     probe.insert(QStringLiteral("tokenIds"), QVariantList{id});
-    const QVariantList rows = m_logos->amm_module.resolveTokens(probe, isWalletOpen());
+    const QVariantList rows = m_logos->amm_module.resolveTokens(probe, walletReady(*this));
     if (rows.isEmpty())
         return QVariantMap{{QStringLiteral("ok"), false},
                            {QStringLiteral("error"), QStringLiteral("unresolved")}};
@@ -519,18 +569,15 @@ bool AmmUiBackend::saveCustomTokenIds(const QStringList& ids) const
 
 QVariantMap AmmUiBackend::createPool(QVariantMap request)
 {
-    // Same connected-state submit guard as the swaps — this app's lock is
+    // Same synchronized-state submit guard as the swaps — this app's lock is
     // authoritative even though the shared wallet may remain open elsewhere.
-    if (!isWalletOpen())
-        return QVariantMap {
-            { QStringLiteral("status"), QStringLiteral("error") },
-            { QStringLiteral("error"), QStringLiteral("wallet_unavailable") },
-        };
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
 
     // The caller supplies the fresh LP holding in the request; the backend forwards to
     // the module (it creates no wallet accounts) and refreshes balances on a successful
     // submit.
-    const QVariantMap result = m_logos->amm_module.createPool(request);
+    const QVariantMap result = m_logos->amm_module.createPool(withFeePayer(request));
     if (result.value(QStringLiteral("status")).toString() == QStringLiteral("ok")
         && !result.value(QStringLiteral("transactionId")).toString().isEmpty())
         refreshBalances();
@@ -539,17 +586,31 @@ QVariantMap AmmUiBackend::createPool(QVariantMap request)
 
 QVariantMap AmmUiBackend::addLiquidity(QVariantMap request)
 {
-    // Same connected-state submit guard as createPool — this app's lock is authoritative
+    // Same synchronized-state submit guard as createPool — this app's lock is authoritative
     // even though the shared wallet may remain open elsewhere.
-    if (!isWalletOpen())
-        return QVariantMap {
-            { QStringLiteral("status"), QStringLiteral("error") },
-            { QStringLiteral("error"), QStringLiteral("wallet_unavailable") },
-        };
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
 
     // The caller supplies the fresh LP holding in the request; the backend forwards to the
     // module (it creates no wallet accounts) and refreshes balances on a successful submit.
-    const QVariantMap result = m_logos->amm_module.addLiquidity(request);
+    const QVariantMap result = m_logos->amm_module.addLiquidity(withFeePayer(request));
+    if (result.value(QStringLiteral("status")).toString() == QStringLiteral("ok")
+        && !result.value(QStringLiteral("transactionId")).toString().isEmpty())
+        refreshBalances();
+    return result;
+}
+
+QVariantMap AmmUiBackend::removeLiquidity(QVariantMap request)
+{
+    // Same connected-state submit guard as createPool/addLiquidity — this app's lock is
+    // authoritative even though the shared wallet may remain open elsewhere.
+    if (const QVariantMap blocked = submitBlocked(); !blocked.isEmpty())
+        return blocked;
+
+    // Every account involved already exists (the LP holding is burned from, the token
+    // holdings receive), so unlike the add path there is nothing to create first —
+    // forward and refresh balances once the withdrawal lands.
+    const QVariantMap result = m_logos->amm_module.removeLiquidity(withFeePayer(request));
     if (result.value(QStringLiteral("status")).toString() == QStringLiteral("ok")
         && !result.value(QStringLiteral("transactionId")).toString().isEmpty())
         refreshBalances();

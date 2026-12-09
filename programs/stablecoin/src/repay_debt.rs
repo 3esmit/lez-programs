@@ -1,26 +1,35 @@
-use nssa_core::{
-    account::{Account, AccountWithMetadata, Data},
-    program::{AccountPostState, ChainedCall, ProgramId},
+use lee_core::{
+    account::{Account, AccountId, AccountWithMetadata, BalanceDiff, Data},
+    program::{AccountStateDiff, ChainedCall},
 };
-use stablecoin_core::{verify_position_and_get_seed, Position};
+use stablecoin_core::{
+    compute_protocol_parameters_pda, compute_stability_fee_accumulator_pda,
+    math::compute_repayment, verify_position_and_get_seed, Position, ProtocolParameters,
+    StabilityFeeAccumulator,
+};
 use token_core::TokenHolding;
 
-/// Repay `amount` of outstanding stablecoin debt against an existing position.
+/// Repay outstanding debt with `amount` as the maximum authorized stablecoin burn.
 ///
-/// Burns `amount` stablecoins from `user_stablecoin_holding` via a chained
-/// `Token::Burn` and decreases `Position.normalized_debt_amount` by the same
-/// amount. The position post-state uses plain [`AccountPostState::new`] — the
-/// PDA was already claimed at `open_position` time.
+/// Caps the chained `Token::Burn` at the ceiling of the position's current
+/// debt. A sufficient maximum clears normalized debt; the unused buffer stays in
+/// the user's holding. Otherwise the entire maximum is burned and the normalized
+/// decrement is rounded down: `⌊amount × FIXED_POINT_ONE / current_accumulator⌋`
+/// (§6.3). The position diff is a plain data write; its PDA was claimed at
+/// opening. Zero maxima and debt-free positions still validate all accounts and
+/// emit a zero-amount burn.
 ///
-/// Until #173 (stability fee accrual) lands, the fee-accrual step is a
-/// no-op (every position structurally has `normalized_debt_amount = 0` today
-/// because `generate_debt` is unimplemented; "fees-accrued" is therefore
-/// vacuously true). A `// TODO(#173)` comment marks where the accrual code
-/// will plug in — right before the `checked_sub` below.
+/// Accrues first, like `generate_debt`: the accumulator is persisted at `now`,
+/// the fees accrued on the existing debt are minted to the surplus holding
+/// (§6.6), and the repayment is priced at the persisted accumulator and its
+/// decrement taken off `total_normalized_debt`.
 ///
-/// Until #173 (`generate_debt`) records the stablecoin definition into
-/// `Position`, this instruction cannot validate that `stablecoin_definition`
-/// is the correct one for the position's debt. The caller is trusted.
+/// A nonzero normalized decrement must leave zero debt or meet the exact accrued
+/// position floor. The global ceiling never restricts repayment.
+///
+/// Allowed while the protocol is frozen — repaying only improves the protocol's
+/// position (§7). `stablecoin_definition` is pinned against
+/// `ProtocolParameters.stablecoin_definition_id`.
 ///
 /// # Panics
 /// - `owner` is not authorized.
@@ -30,16 +39,32 @@ use token_core::TokenHolding;
 /// - `user_stablecoin_holding` is not authorized, is uninitialized, is owned by a different Token
 ///   Program than `stablecoin_definition`, or holds a [`TokenHolding`] whose `definition_id` does
 ///   not match `stablecoin_definition.account_id`.
-/// - `stablecoin_definition` is uninitialized.
-/// - `amount > Position.normalized_debt_amount`.
+/// - `stablecoin_definition` is uninitialized, or does not match
+///   `protocol_parameters.stablecoin_definition_id`.
+/// - `stablecoin_master_holding` fails the surplus-account checks of
+///   [`crate::checks::surplus_mint_call`].
+/// - `protocol_parameters` or `stability_fee_accumulator` is uninitialized, wrongly owned, not at
+///   its canonical PDA, or does not decode.
+/// - `clock` is not the initialized system `CLOCK_01` account.
+/// - Projecting the accumulator exceeds the supported arithmetic range.
+/// - The capped decrement exceeds the aggregate normalized-debt counter.
+/// - A nonzero decrement leaves positive debt below the configured floor.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the eight account inputs mirror the spec §10.8 ABI"
+)]
 pub fn repay_debt(
     owner: AccountWithMetadata,
     position: AccountWithMetadata,
     stablecoin_definition: AccountWithMetadata,
     user_stablecoin_holding: AccountWithMetadata,
-    stablecoin_program_id: ProgramId,
+    stablecoin_master_holding: AccountWithMetadata,
+    stability_fee_accumulator: AccountWithMetadata,
+    protocol_parameters: AccountWithMetadata,
+    clock: AccountWithMetadata,
+    stablecoin_program_id: AccountId,
     amount: u128,
-) -> (Vec<AccountPostState>, Vec<ChainedCall>) {
+) -> (Vec<AccountStateDiff>, Vec<ChainedCall>) {
     assert!(owner.is_authorized, "Owner authorization is missing");
     assert_ne!(
         position.account,
@@ -73,6 +98,21 @@ pub fn repay_debt(
         user_stablecoin_holding.is_authorized,
         "User stablecoin holding authorization is missing"
     );
+
+    let parameters = ProtocolParameters::try_from(&crate::checks::decode_global(
+        &protocol_parameters,
+        compute_protocol_parameters_pda(stablecoin_program_id),
+        stablecoin_program_id,
+        "ProtocolParameters",
+    ))
+    .expect("ProtocolParameters must decode");
+    // `is_frozen` is deliberately not read: repaying only improves the protocol's
+    // position, so spec §7 keeps it available while frozen.
+    assert_eq!(
+        stablecoin_definition.account_id, parameters.stablecoin_definition_id,
+        "Stablecoin definition does not match the one bound at initialize_program"
+    );
+
     assert_ne!(
         user_stablecoin_holding.account,
         Account::default(),
@@ -95,15 +135,49 @@ pub fn repay_debt(
         "Stablecoin holding does not match the provided stablecoin definition"
     );
 
-    // TODO(#173): accrue stability fees onto position_data.normalized_debt_amount
-    // here, before the checked_sub below. Today every position has
-    // normalized_debt_amount = 0 (no generate_debt yet), so the precondition is
-    // trivially met.
+    let accumulator = StabilityFeeAccumulator::try_from(&crate::checks::decode_global(
+        &stability_fee_accumulator,
+        compute_stability_fee_accumulator_pda(stablecoin_program_id),
+        stablecoin_program_id,
+        "StabilityFeeAccumulator",
+    ))
+    .expect("StabilityFeeAccumulator must decode");
+
+    let now = crate::accrue_stability_fee::read_clock(&clock);
+    let mut accrual = crate::accrue_stability_fee::accrue_fees(&parameters, &accumulator, now);
+    let surplus_mint = crate::checks::surplus_mint_call(
+        &stablecoin_definition,
+        &stablecoin_master_holding,
+        &parameters,
+        stablecoin_program_id,
+        accrual.accrued_fees,
+    );
+    let current_accumulator = accrual.accumulator.accumulated_rate_at_last_accrual;
+
+    let repayment = compute_repayment(
+        amount,
+        position_data.normalized_debt_amount,
+        current_accumulator,
+    );
     let new_debt = position_data
         .normalized_debt_amount
-        .checked_sub(amount)
-        .expect("Repay amount exceeds outstanding debt");
-
+        .checked_sub(repayment.normalized_debt_decrement)
+        .expect("Repayment decrement is capped at outstanding normalized debt");
+    accrual.accumulator.total_normalized_debt = accrual
+        .accumulator
+        .total_normalized_debt
+        .checked_sub(repayment.normalized_debt_decrement)
+        .expect("Total normalized debt underflow");
+    if repayment.normalized_debt_decrement != 0 {
+        assert!(
+            stablecoin_core::debt_limits::meets_debt_floor(
+                new_debt,
+                current_accumulator,
+                parameters.minimum_debt_amount,
+            ),
+            "Position debt is below minimum_debt_amount"
+        );
+    }
     let updated_position = Position {
         owner_account_id: position_data.owner_account_id,
         position_nonce: position_data.position_nonce,
@@ -112,24 +186,35 @@ pub fn repay_debt(
         normalized_debt_amount: new_debt,
         opened_at: position_data.opened_at,
     };
-    let mut position_post = position.account.clone();
-    position_post.data = Data::from(&updated_position);
+    let token_program_id = user_stablecoin_holding.account.program_owner;
+    let stablecoin_definition_id = stablecoin_definition.account_id;
+    let user_stablecoin_holding_id = user_stablecoin_holding.account_id;
 
-    let post_states = vec![
-        AccountPostState::new(owner.account),
-        AccountPostState::new(position_post),
-        AccountPostState::new(stablecoin_definition.account.clone()),
-        AccountPostState::new(user_stablecoin_holding.account.clone()),
+    let state_diffs = vec![
+        AccountStateDiff::unchanged(owner),
+        AccountStateDiff::new(position, BalanceDiff::Add(0), Data::from(&updated_position)),
+        AccountStateDiff::unchanged(stablecoin_definition),
+        AccountStateDiff::unchanged(user_stablecoin_holding),
+        AccountStateDiff::unchanged(stablecoin_master_holding),
+        AccountStateDiff::new(
+            stability_fee_accumulator,
+            BalanceDiff::Add(0),
+            Data::from(&accrual.accumulator),
+        ),
+        AccountStateDiff::unchanged(protocol_parameters),
+        AccountStateDiff::unchanged(clock),
     ];
 
-    let token_program_id = user_stablecoin_holding.account.program_owner;
     let burn_call = ChainedCall::new(
         token_program_id,
-        vec![stablecoin_definition, user_stablecoin_holding],
+        vec![stablecoin_definition_id, user_stablecoin_holding_id],
         &token_core::Instruction::Burn {
-            amount_to_burn: amount,
+            amount_to_burn: repayment.amount_to_burn,
         },
     );
 
-    (post_states, vec![burn_call])
+    (
+        state_diffs,
+        surplus_mint.into_iter().chain([burn_call]).collect(),
+    )
 }

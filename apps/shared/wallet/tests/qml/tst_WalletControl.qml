@@ -14,21 +14,43 @@ Item {
             property bool isWalletOpen: false
             property bool walletExists: true
             property string walletHome: "/wallet"
+            property string syncStatus: "closed"
+            property string syncError: ""
+            property bool initialSync: false
+            property bool syncProgressKnown: false
+            property int syncCurrentBlock: 0
+            property int syncTargetBlock: 0
+            property int syncRemainingBlocks: 0
+            property bool createLeavesSyncing: false
             property int openCalls: 0
             property int createCalls: 0
             property int publicAccountCalls: 0
             property int privateAccountCalls: 0
+            property int cancelCalls: 0
+            property int refreshCalls: 0
             property int disconnectCalls: 0
+            property string feePayerId: ""
+            property int feePayerCalls: 0
+
+            function setFeePayer(accountId) {
+                feePayerCalls++
+                feePayerId = accountId
+                return true
+            }
 
             function openExisting() {
                 openCalls++
                 isWalletOpen = true
+                initialSync = false
+                syncStatus = "ready"
                 return true
             }
 
             function createNewDefault(_password) {
                 createCalls++
                 isWalletOpen = true
+                initialSync = createLeavesSyncing
+                syncStatus = createLeavesSyncing ? "syncing" : "ready"
                 return "alpha beta gamma"
             }
 
@@ -42,9 +64,24 @@ Item {
                 return "b".repeat(64)
             }
 
+            function refreshAccounts() {
+                refreshCalls++
+                syncStatus = "syncing"
+            }
+
             function disconnectWallet() {
                 disconnectCalls++
                 isWalletOpen = false
+                initialSync = false
+                syncStatus = "closed"
+            }
+
+            function cancelSync() {
+                cancelCalls++
+                syncError = "sync_cancelled"
+                isWalletOpen = false
+                initialSync = false
+                syncStatus = "error"
             }
         }
     }
@@ -114,8 +151,9 @@ Item {
             verify(backend, "Backend exists")
             const model = createTemporaryObject(modelComponent, root)
             verify(model, "Account model exists")
+            // canPayFees comes from the backend's fee-reserve check; default it off.
             for (const account of accounts || [])
-                model.append(account)
+                model.append(Object.assign({ canPayFees: false }, account))
             const control = createTemporaryObject(controlComponent, root, {
                 wallet: backend,
                 accountModel: model
@@ -163,6 +201,105 @@ Item {
             verify(continueButton.enabled)
             mouseClick(continueButton)
             tryCompare(dialog, "opened", false)
+        }
+
+        function test_displaysAndCancelsSync() {
+            const fixture = createControl({
+                isWalletOpen: true,
+                syncStatus: "syncing",
+                initialSync: true,
+                syncProgressKnown: true,
+                syncCurrentBlock: 100,
+                syncTargetBlock: 500,
+                syncRemainingBlocks: 400
+            }, [])
+            const cancelButton = findChild(fixture.control, "walletCancelSyncButton")
+            verify(cancelButton && cancelButton.visible, "Sync cancel button is visible")
+            verify(fixture.control.syncProgressText.indexOf("100") >= 0)
+            verify(fixture.control.syncProgressText.indexOf("500") >= 0)
+
+            mouseClick(cancelButton)
+            compare(fixture.backend.cancelCalls, 1)
+            tryCompare(fixture.control, "synchronizing", false)
+            tryCompare(fixture.control, "connected", false)
+            const message = findChild(fixture.control, "walletMessageDialog")
+            tryCompare(message, "opened", true)
+            verify(message.message.indexOf("sync_cancelled") >= 0)
+            message.close()
+
+            const errorButton = findChild(fixture.control, "walletSyncErrorButton")
+            verify(errorButton && errorButton.visible)
+            mouseClick(errorButton)
+            compare(fixture.backend.openCalls, 1)
+            tryCompare(fixture.control, "syncFailed", false)
+        }
+
+        function test_retrySyncReceivesPointer_data() {
+            return [
+                { tag: "connected-desktop", connected: true, compact: false },
+                { tag: "connected-compact", connected: true, compact: true },
+                { tag: "disconnected-desktop", connected: false, compact: false },
+                { tag: "disconnected-compact", connected: false, compact: true }
+            ]
+        }
+
+        function test_retrySyncReceivesPointer(data) {
+            const fixture = createControl({
+                isWalletOpen: data.connected,
+                syncStatus: data.connected ? "ready" : "closed"
+            }, [])
+            fixture.control.compact = data.compact
+            fixture.backend.syncError = "read_failed"
+            fixture.backend.syncStatus = "error"
+
+            const retryButton = findChild(fixture.control, "walletSyncErrorButton")
+            const connectButton = findChild(fixture.control, "walletConnectButton")
+            const accountButton = findChild(fixture.control, "walletAccountButton")
+            const menu = findChild(fixture.control, "walletMenu")
+            verify(retryButton.visible)
+            verify(!connectButton.visible)
+            verify(!accountButton.visible)
+
+            mouseClick(retryButton)
+            compare(fixture.backend.refreshCalls, data.connected ? 1 : 0)
+            compare(fixture.backend.openCalls, data.connected ? 0 : 1)
+            compare(menu.opened, false)
+            tryCompare(retryButton, "visible", false)
+
+            fixture.backend.syncStatus = "ready"
+            tryCompare(accountButton, "visible", true)
+            tryCompare(accountButton, "enabled", true)
+            compare(connectButton.visible, false)
+        }
+
+        function test_creationShowsSyncProgressAndCancellation() {
+            const fixture = createControl({
+                walletExists: false,
+                createLeavesSyncing: true,
+                syncProgressKnown: true,
+                syncCurrentBlock: 100,
+                syncTargetBlock: 500,
+                syncRemainingBlocks: 400
+            }, [])
+            mouseClick(findChild(fixture.control, "walletConnectButton"))
+            const dialog = findChild(fixture.control, "createWalletDialog")
+            tryCompare(dialog, "opened", true)
+            findChild(dialog, "walletPasswordField").text = "secret"
+            findChild(dialog, "walletConfirmPasswordField").text = "secret"
+            mouseClick(findChild(dialog, "createWalletButton"))
+            tryCompare(dialog, "mnemonic", "alpha beta gamma")
+
+            const status = findChild(dialog, "walletSyncStatus")
+            const cancelButton = findChild(dialog, "walletCancelSyncButton")
+            verify(status && status.visible, "Creation sync status is visible")
+            verify(cancelButton && cancelButton.visible, "Creation sync cancel button is visible")
+            verify(status.text.indexOf("100") >= 0)
+
+            mouseClick(cancelButton)
+            compare(fixture.backend.cancelCalls, 1)
+            tryCompare(cancelButton, "visible", false)
+            verify(status.visible)
+            verify(status.text.indexOf("sync_cancelled") >= 0)
         }
 
         function test_clampsSelectionAndDisconnectsLocally() {
@@ -241,6 +378,47 @@ Item {
             secondAccount.clicked()
             tryCompare(fixture.control, "selectedIndex", 1)
             compare(fixture.control.selectedAddress, "b".repeat(64))
+        }
+
+        function test_selectsFundedFeePayer() {
+            const fixture = createControl({ isWalletOpen: true, feePayerId: "a".repeat(64) }, [
+                { name: "One", address: "a".repeat(64), balance: "1000000000", isPublic: true, canPayFees: true },
+                { name: "Two", address: "b".repeat(64), balance: "2000000000", isPublic: false },
+                { name: "Three", address: "c".repeat(64), balance: "1", isPublic: true },
+                { name: "Four", address: "d".repeat(64), balance: "500000000", isPublic: true, canPayFees: true }
+            ])
+            mouseClick(findChild(fixture.control, "walletAccountButton"))
+            const label = findChild(fixture.control, "walletFeePayerLabel")
+            tryVerify(function() { return label && label.visible })
+            verify(label.text.indexOf("aaaaaa") === 0, label.text)
+            verify(label.text.indexOf("1000000000") > 0, label.text)
+
+            mouseClick(findChild(fixture.control, "walletChangeFeePayerButton"))
+            const list = findChild(fixture.control, "walletFeePayerList")
+            tryCompare(list, "count", 4)
+            tryVerify(function() { return list.itemAtIndex(3) !== null })
+            verify(list.itemAtIndex(0).visible)
+            verify(!list.itemAtIndex(1).visible, "Private account cannot pay")
+            verify(!list.itemAtIndex(2).visible, "Balance below the fee reserve cannot pay")
+            verify(!findChild(fixture.control, "walletNoFeePayerLabel").visible)
+
+            list.itemAtIndex(3).children[0].clicked()
+            compare(fixture.backend.feePayerCalls, 1)
+            compare(fixture.backend.feePayerId, "d".repeat(64))
+            tryVerify(function() { return label.text.indexOf("dddddd") === 0 })
+        }
+
+        function test_warnsWithoutFundedFeePayer() {
+            const fixture = createControl({ isWalletOpen: true }, [
+                { name: "One", address: "a".repeat(64), balance: "1", isPublic: true }
+            ])
+            mouseClick(findChild(fixture.control, "walletAccountButton"))
+            const label = findChild(fixture.control, "walletFeePayerLabel")
+            tryVerify(function() { return label && label.visible })
+            compare(label.text, "No funded public account")
+            mouseClick(findChild(fixture.control, "walletChangeFeePayerButton"))
+            const warning = findChild(fixture.control, "walletNoFeePayerLabel")
+            tryVerify(function() { return warning && warning.visible })
         }
 
         function test_createsAccount() {
@@ -334,6 +512,73 @@ Item {
             verify(addPosition.y + addButton.height <= menu.y + menu.height,
                    "Add account bottom: " + (addPosition.y + addButton.height)
                    + ", menu bottom: " + (menu.y + menu.height))
+        }
+
+        // Asserts `item` lies inside the opened wallet menu, in window coordinates.
+        function verifyInsideMenu(window, menu, item, what) {
+            const position = item.mapToItem(window.contentItem, 0, 0)
+            const menuTop = menu.parent.mapToItem(window.contentItem, 0, menu.y).y
+            verify(position.y >= menuTop, what + " top: " + position.y + ", menu top: " + menuTop)
+            verify(position.y + item.height <= menuTop + menu.height,
+                   what + " bottom: " + (position.y + item.height)
+                   + ", menu bottom: " + (menuTop + menu.height))
+            verify(position.y + item.height <= window.height,
+                   what + " bottom: " + (position.y + item.height) + ", window: " + window.height)
+        }
+
+        function test_feePayerSelectorReachableInShortWindow() {
+            const backend = createTemporaryObject(backendComponent, root, {
+                isWalletOpen: true,
+                feePayerId: "0".repeat(64)
+            })
+            const model = createTemporaryObject(modelComponent, root)
+            verify(backend && model, "Wallet fixture exists")
+            for (let index = 0; index < 6; ++index) {
+                model.append({
+                    name: "Account " + index,
+                    address: String(index).repeat(64),
+                    balance: "1000000000",
+                    isPublic: true,
+                    canPayFees: true
+                })
+            }
+
+            // The smallest supported standalone window.
+            const window = createTemporaryObject(compactWindowComponent, root, { height: 222 })
+            verify(window, "Short window exists")
+            window.control.wallet = backend
+            window.control.accountModel = model
+            waitForRendering(window.contentItem)
+
+            mouseClick(findChild(window.control, "walletAccountButton"))
+            const menu = findChild(window.control, "walletMenu")
+            tryCompare(menu, "opened", true)
+
+            // The overview scrolls to the fee-payer card when it does not fit.
+            const overview = findChild(window.control, "walletOverview")
+            verify(overview, "Overview exists")
+            verify(overview.contentHeight > overview.height,
+                   "Overview content " + overview.contentHeight + " fits in " + overview.height)
+            overview.contentY = overview.contentHeight - overview.height
+            const changeButton = findChild(window.control, "walletChangeFeePayerButton")
+            tryVerify(function() { return changeButton.mapToItem(window.contentItem, 0, 0).y
+                                          + changeButton.height <= window.height })
+            verifyInsideMenu(window, menu, changeButton, "Change button")
+            mouseClick(changeButton)
+
+            // The stack ignores input until the push transition settles.
+            tryCompare(findChild(window.control, "walletStack"), "busy", false)
+            const list = findChild(window.control, "walletFeePayerList")
+            tryVerify(function() { return list && list.visible && list.height > 0 })
+            list.positionViewAtEnd()
+            tryVerify(function() { return list.itemAtIndex(5) !== null })
+            const lastPayer = list.itemAtIndex(5)
+            tryVerify(function() { return lastPayer.mapToItem(window.contentItem, 0, 0).y
+                                          + lastPayer.height <= window.height })
+            verifyInsideMenu(window, menu, lastPayer, "Last payer")
+            mouseClick(lastPayer)
+            compare(backend.feePayerCalls, 1)
+            compare(backend.feePayerId, "5".repeat(64))
         }
     }
 }

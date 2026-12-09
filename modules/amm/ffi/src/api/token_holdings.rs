@@ -18,7 +18,7 @@ use crate::account::{account_id_hex, parse_program_id};
 
 pub(super) fn token_holdings(request: TokenHoldingsRequest) -> Result<Value, String> {
     let amm_program = parse_program_id(&request.amm_program_id)?;
-    let config = load_config(amm_program, &request.config)?;
+    let (_, config) = load_config(amm_program, &request.config)?;
     let holdings = wallet_holdings(&request.wallet_accounts, config.token_program_id);
     let rows = holdings
         .into_iter()
@@ -40,16 +40,13 @@ pub(super) fn token_holdings(request: TokenHoldingsRequest) -> Result<Value, Str
 #[cfg(test)]
 mod tests {
     use amm_core::{compute_config_pda, AmmConfig};
-    use nssa_core::{
-        account::{Account, AccountId, Data},
-        program::ProgramId,
-    };
+    use lee_core::account::{Account, AccountId, Data};
     use token_core::TokenHolding;
 
     use super::*;
     use crate::account::{account_read, AccountRead};
 
-    fn token_program() -> ProgramId {
+    fn token_program() -> AccountId {
         parse_program_id(&"01".repeat(32)).unwrap()
     }
 
@@ -66,17 +63,22 @@ mod tests {
         account_read(id, &account)
     }
 
-    fn config_read(amm: ProgramId) -> AccountRead {
+    fn config_read(amm: AccountId) -> AccountRead {
         let account = Account {
             program_owner: amm,
             data: Data::from(&AmmConfig {
                 token_program_id: token_program(),
                 twap_oracle_program_id: parse_program_id(&"02".repeat(32)).unwrap(),
                 authority: AccountId::new([0x09; 32]),
+                swap_fee_bps: 30,
+                protocol_fee_bps: 0,
             }),
             ..Account::default()
         };
-        account_read(compute_config_pda(amm), &account)
+        account_read(
+            compute_config_pda(amm, AccountId::new([0x07; 32]), [0; 32]),
+            &account,
+        )
     }
 
     #[test]

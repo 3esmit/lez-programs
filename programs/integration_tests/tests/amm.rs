@@ -3,25 +3,119 @@
     reason = "integration fixtures use fixed balances to assert AMM state transitions"
 )]
 
-use amm_core::{
-    PoolDefinition, FEE_TIER_BPS_1, FEE_TIER_BPS_100, FEE_TIER_BPS_30, FEE_TIER_BPS_5,
-    MINIMUM_LIQUIDITY,
-};
+use std::collections::HashMap;
+
+use amm_core::{PoolDefinition, FEE_TIER_BPS_30, MINIMUM_LIQUIDITY};
 use clock_core::{ClockAccountData, CLOCK_01_PROGRAM_ACCOUNT_ID};
-use nssa::{
+use integration_tests::{
+    private_authorized_init_identity, private_authorized_update_identity,
+    private_foreign_init_identity, GroupOwner,
+};
+use lee::{
     error::LeeError,
-    program_deployment_transaction::{self, ProgramDeploymentTransaction},
+    execute_and_prove,
+    privacy_preserving_transaction::{
+        circuit::ProgramWithDependencies, Message, PrivacyPreservingTransaction, WitnessSet,
+    },
+    program::Program,
     public_transaction, PrivateKey, PublicKey, PublicTransaction, V03State,
 };
-use nssa_core::account::{Account, AccountId, Data, Nonce};
+use lee_core::{
+    account::{Account, AccountId, AccountWithMetadata, Data, Nonce},
+    encryption::ViewingPublicKey,
+    AuthorizationSecretKey, Commitment, InputAccountIdentity, Nullifier, NullifierPublicKey,
+    NullifierSecretKey,
+};
 use token_core::{TokenDefinition, TokenHolding};
 
 struct Keys;
 struct Ids;
 struct Balances;
 struct Accounts;
+struct PrivateKeys;
+
+impl PrivateKeys {
+    /// The authorization key is the root credential under v0.2.5: the circuit takes an
+    /// `ask` and derives the `nsk` from it, so the fixture roots here.
+    fn user_a_ask() -> AuthorizationSecretKey {
+        AuthorizationSecretKey([161; 32])
+    }
+
+    fn user_a_nsk() -> NullifierSecretKey {
+        NullifierSecretKey::from(&Self::user_a_ask())
+    }
+
+    fn user_a_npk() -> NullifierPublicKey {
+        NullifierPublicKey::from(&Self::user_a_nsk())
+    }
+
+    fn user_a_vpk() -> ViewingPublicKey {
+        ViewingPublicKey::from_seed(&[171; 32], &[172; 32])
+    }
+
+    fn user_a_id() -> AccountId {
+        AccountId::for_regular_private_account(&Self::user_a_npk(), &Self::user_a_vpk(), 0)
+    }
+
+    /// The authorization key is the root credential under v0.2.5: the circuit takes an
+    /// `ask` and derives the `nsk` from it, so the fixture roots here.
+    fn user_lp_ask() -> AuthorizationSecretKey {
+        AuthorizationSecretKey([162; 32])
+    }
+
+    fn user_lp_nsk() -> NullifierSecretKey {
+        NullifierSecretKey::from(&Self::user_lp_ask())
+    }
+
+    fn user_lp_npk() -> NullifierPublicKey {
+        NullifierPublicKey::from(&Self::user_lp_nsk())
+    }
+
+    fn user_lp_vpk() -> ViewingPublicKey {
+        ViewingPublicKey::from_seed(&[173; 32], &[174; 32])
+    }
+
+    fn user_lp_id() -> AccountId {
+        AccountId::for_regular_private_account(&Self::user_lp_npk(), &Self::user_lp_vpk(), 0)
+    }
+
+    /// The authorization key is the root credential under v0.2.5: the circuit takes an
+    /// `ask` and derives the `nsk` from it, so the fixture roots here.
+    fn user_b_ask() -> AuthorizationSecretKey {
+        AuthorizationSecretKey([163; 32])
+    }
+
+    fn user_b_nsk() -> NullifierSecretKey {
+        NullifierSecretKey::from(&Self::user_b_ask())
+    }
+
+    fn user_b_npk() -> NullifierPublicKey {
+        NullifierPublicKey::from(&Self::user_b_nsk())
+    }
+
+    fn user_b_vpk() -> ViewingPublicKey {
+        ViewingPublicKey::from_seed(&[175; 32], &[176; 32])
+    }
+
+    fn user_b_id() -> AccountId {
+        AccountId::for_regular_private_account(&Self::user_b_npk(), &Self::user_b_vpk(), 0)
+    }
+}
+
+/// Canonical test namespace nonce: the owner's default (all-zero) AMM instance.
+const TEST_NONCE: [u8; 32] = [0; 32];
 
 impl Keys {
+    /// Signing key for the account that owns the canonical test AMM instance's namespace.
+    fn amm_owner() -> PrivateKey {
+        PrivateKey::try_new([30; 32]).expect("valid private key")
+    }
+
+    /// Signing key for a second, independent AMM instance owner (namespace isolation test).
+    fn amm_owner_b() -> PrivateKey {
+        PrivateKey::try_new([35; 32]).expect("valid private key")
+    }
+
     fn user_a() -> PrivateKey {
         PrivateKey::try_new([31; 32]).expect("valid private key")
     }
@@ -40,20 +134,39 @@ impl Keys {
 }
 
 impl Ids {
-    fn token_program() -> nssa_core::program::ProgramId {
-        token_methods::TOKEN_ID
+    /// The program's account id: since v0.2.5 a program is addressed by its deployed
+    /// `ProgramHeader` account, and the test harness seeds that header at the ImageID
+    /// bijection address, so `AccountId::from(<ELF>_ID)` is where it lives here.
+    fn token_program() -> AccountId {
+        AccountId::from(token_methods::TOKEN_ID)
     }
 
-    fn amm_program() -> nssa_core::program::ProgramId {
-        amm_methods::AMM_ID
+    /// The program's account id: since v0.2.5 a program is addressed by its deployed
+    /// `ProgramHeader` account, and the test harness seeds that header at the ImageID
+    /// bijection address, so `AccountId::from(<ELF>_ID)` is where it lives here.
+    fn amm_program() -> AccountId {
+        AccountId::from(amm_methods::AMM_ID)
     }
 
-    fn twap_oracle_program() -> nssa_core::program::ProgramId {
-        twap_oracle_methods::TWAP_ORACLE_ID
+    /// The program's account id: since v0.2.5 a program is addressed by its deployed
+    /// `ProgramHeader` account, and the test harness seeds that header at the ImageID
+    /// bijection address, so `AccountId::from(<ELF>_ID)` is where it lives here.
+    fn twap_oracle_program() -> AccountId {
+        AccountId::from(twap_oracle_methods::TWAP_ORACLE_ID)
+    }
+
+    /// The account that owns (and signs for) the canonical test AMM instance's namespace.
+    fn amm_owner() -> AccountId {
+        AccountId::from(&PublicKey::new_from_private_key(&Keys::amm_owner()))
+    }
+
+    /// A second, independent AMM instance owner (namespace isolation test).
+    fn amm_owner_b() -> AccountId {
+        AccountId::from(&PublicKey::new_from_private_key(&Keys::amm_owner_b()))
     }
 
     fn config() -> AccountId {
-        amm_core::compute_config_pda(Self::amm_program())
+        amm_core::compute_config_pda(Self::amm_program(), Self::amm_owner(), TEST_NONCE)
     }
 
     fn price_observations(window_duration: u64) -> AccountId {
@@ -90,6 +203,7 @@ impl Ids {
     fn pool_definition() -> AccountId {
         amm_core::compute_pool_pda(
             Self::amm_program(),
+            Self::config(),
             Self::token_a_definition(),
             Self::token_b_definition(),
         )
@@ -115,6 +229,22 @@ impl Ids {
         amm_core::compute_vault_pda(
             Self::amm_program(),
             Self::pool_definition(),
+            Self::token_b_definition(),
+        )
+    }
+
+    fn protocol_fee_holding_a() -> AccountId {
+        amm_core::compute_protocol_fee_pda(
+            Self::amm_program(),
+            Self::config(),
+            Self::token_a_definition(),
+        )
+    }
+
+    fn protocol_fee_holding_b() -> AccountId {
+        amm_core::compute_protocol_fee_pda(
+            Self::amm_program(),
+            Self::config(),
             Self::token_b_definition(),
         )
     }
@@ -371,6 +501,27 @@ impl Accounts {
                 token_program_id: Ids::token_program(),
                 twap_oracle_program_id: Ids::twap_oracle_program(),
                 authority: Ids::admin(),
+                // The swap fee is now instance-wide (moved off the pool); protocol fee off by
+                // default.
+                swap_fee_bps: Balances::fee_tier(),
+                protocol_fee_bps: 0,
+            }),
+            nonce: Nonce(0),
+        }
+    }
+
+    /// Like [`config`], but with a nonzero `protocol_fee_bps` so swaps divert part of the swap fee
+    /// to the instance's protocol-fee holding. Used by the end-to-end protocol-fee tests.
+    fn config_with_protocol_fee(protocol_fee_bps: u128) -> Account {
+        Account {
+            program_owner: Ids::amm_program(),
+            balance: 0_u128,
+            data: Data::from(&amm_core::AmmConfig {
+                token_program_id: Ids::token_program(),
+                twap_oracle_program_id: Ids::twap_oracle_program(),
+                authority: Ids::admin(),
+                swap_fee_bps: Balances::fee_tier(),
+                protocol_fee_bps,
             }),
             nonce: Nonce(0),
         }
@@ -427,7 +578,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::pool_lp_supply_init(),
                 reserve_a: Balances::vault_a_init(),
                 reserve_b: Balances::vault_b_init(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -538,7 +688,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::pool_lp_supply_init(),
                 reserve_a: Balances::reserve_a_swap_1(),
                 reserve_b: Balances::reserve_b_swap_1(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -605,7 +754,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::pool_lp_supply_init(),
                 reserve_a: Balances::reserve_a_swap_2(),
                 reserve_b: Balances::reserve_b_swap_2(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -672,7 +820,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::pool_lp_supply_init(),
                 reserve_a: Balances::reserve_a_swap_exact_output_a_to_b(),
                 reserve_b: Balances::reserve_b_swap_exact_output_a_to_b(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -739,7 +886,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::pool_lp_supply_init(),
                 reserve_a: Balances::reserve_a_swap_exact_output_b_to_a(),
                 reserve_b: Balances::reserve_b_swap_exact_output_b_to_a(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -806,7 +952,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::token_lp_supply_add(),
                 reserve_a: Balances::vault_a_add(),
                 reserve_b: Balances::vault_b_add(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -899,7 +1044,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::token_lp_supply_remove(),
                 reserve_a: Balances::vault_a_remove(),
                 reserve_b: Balances::vault_b_remove(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -979,20 +1123,6 @@ impl Accounts {
         }
     }
 
-    fn token_lp_definition_reinitializable() -> Account {
-        Account {
-            program_owner: Ids::token_program(),
-            balance: 0_u128,
-            data: Data::from(&TokenDefinition::Fungible {
-                name: String::from("LP Token"),
-                total_supply: 0,
-                metadata_id: None,
-                authority: Some(Ids::token_lp_definition()),
-            }),
-            nonce: Nonce(0),
-        }
-    }
-
     fn vault_a_reinitializable() -> Account {
         Account {
             program_owner: Ids::token_program(),
@@ -1012,25 +1142,6 @@ impl Accounts {
             data: Data::from(&TokenHolding::Fungible {
                 definition_id: Ids::token_b_definition(),
                 balance: 0,
-            }),
-            nonce: Nonce(0),
-        }
-    }
-
-    fn pool_definition_zero_supply_reinitializable() -> Account {
-        Account {
-            program_owner: Ids::amm_program(),
-            balance: 0_u128,
-            data: Data::from(&PoolDefinition {
-                definition_token_a_id: Ids::token_a_definition(),
-                definition_token_b_id: Ids::token_b_definition(),
-                vault_a_id: Ids::vault_a(),
-                vault_b_id: Ids::vault_b(),
-                liquidity_pool_id: Ids::token_lp_definition(),
-                liquidity_pool_supply: 0,
-                reserve_a: 0,
-                reserve_b: 0,
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -1111,7 +1222,6 @@ impl Accounts {
                 liquidity_pool_supply: Balances::lp_supply_init(),
                 reserve_a: Balances::vault_a_init(),
                 reserve_b: Balances::vault_b_init(),
-                fees: Balances::fee_tier(),
             }),
             nonce: Nonce(0),
         }
@@ -1130,29 +1240,18 @@ impl Accounts {
     }
 }
 
+// v0.2.5 deleted `ProgramDeploymentTransaction`; deployment is now the `program_loader`
+// pseudo-program's WriteSegment/CreateHeader flow. `with_programs` seeds each program in the
+// shape that flow produces — a loader-owned header plus its segment — without making every
+// test drive a deployment. The header lands at `AccountId::from(program.id())`, so a program's
+// account id stays derivable from its ELF here.
 fn deploy_programs(state: &mut V03State) {
-    let token_message =
-        program_deployment_transaction::Message::new(token_methods::TOKEN_ELF.to_vec());
-    state
-        .transition_from_program_deployment_transaction(&ProgramDeploymentTransaction::new(
-            token_message,
-        ))
-        .expect("token program deployment must succeed");
-
-    let amm_message = program_deployment_transaction::Message::new(amm_methods::AMM_ELF.to_vec());
-    state
-        .transition_from_program_deployment_transaction(&ProgramDeploymentTransaction::new(
-            amm_message,
-        ))
-        .expect("amm program deployment must succeed");
-
-    let twap_message =
-        program_deployment_transaction::Message::new(twap_oracle_methods::TWAP_ORACLE_ELF.to_vec());
-    state
-        .transition_from_program_deployment_transaction(&ProgramDeploymentTransaction::new(
-            twap_message,
-        ))
-        .expect("twap oracle program deployment must succeed");
+    *state = std::mem::take(state).with_programs([
+        Program::new(token_methods::TOKEN_ELF.to_vec().into()).expect("valid token ELF"),
+        Program::new(amm_methods::AMM_ELF.to_vec().into()).expect("valid amm ELF"),
+        Program::new(twap_oracle_methods::TWAP_ORACLE_ELF.to_vec().into())
+            .expect("valid twap oracle ELF"),
+    ]);
 }
 
 fn state_for_amm_tests() -> V03State {
@@ -1222,13 +1321,11 @@ fn state_for_amm_tests_with_precreated_user_lp_for_new_def() -> V03State {
 #[cfg(test)]
 fn try_execute_new_definition(
     state: &mut V03State,
-    fees: u128,
     authorize_user_lp: bool,
 ) -> Result<(), LeeError> {
     let instruction = amm_core::Instruction::NewDefinition {
         token_a_amount: Balances::vault_a_init(),
         token_b_amount: Balances::vault_b_init(),
-        fees,
         deadline: u64::MAX,
     };
 
@@ -1273,12 +1370,15 @@ fn try_execute_new_definition(
     };
 
     let tx = PublicTransaction::new(message, witness_set);
-    state.transition_from_public_transaction(&tx, 0, 0)
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
 }
 
 #[cfg(test)]
-fn execute_new_definition(state: &mut V03State, fees: u128) {
-    try_execute_new_definition(state, fees, true).unwrap();
+fn execute_new_definition(state: &mut V03State) {
+    try_execute_new_definition(state, true).unwrap();
 }
 
 #[cfg(test)]
@@ -1300,6 +1400,7 @@ fn execute_swap_a_to_b(state: &mut V03State, swap_amount_in: u128, min_amount_ou
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![current_nonce(state, Ids::user_a())],
         instruction,
@@ -1332,6 +1433,7 @@ fn execute_swap_b_to_a(state: &mut V03State, swap_amount_in: u128, min_amount_ou
             Ids::user_a(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_b(),
         ],
         vec![current_nonce(state, Ids::user_b())],
         instruction,
@@ -1428,24 +1530,152 @@ fn execute_remove_liquidity(
 
 #[cfg(test)]
 fn execute_initialize(state: &mut V03State) {
+    execute_initialize_for(
+        state,
+        &Keys::amm_owner(),
+        TEST_NONCE,
+        amm_core::compute_config_pda(Ids::amm_program(), Ids::amm_owner(), TEST_NONCE),
+    )
+    .unwrap();
+}
+
+/// Initializes a namespaced AMM instance keyed by `(owner, nonce)`. The owner is the first,
+/// signing account (its key squat-proofs the namespace); `config_id` is the instance's config PDA
+/// derived from that namespace. Matches the guest account order `[owner (signer), config (init)]`.
+#[cfg(test)]
+fn execute_initialize_for(
+    state: &mut V03State,
+    owner_key: &PrivateKey,
+    nonce: [u8; 32],
+    config_id: AccountId,
+) -> Result<(), LeeError> {
+    let owner_id = AccountId::from(&PublicKey::new_from_private_key(owner_key));
     let instruction = amm_core::Instruction::Initialize {
+        nonce,
         token_program_id: Ids::token_program(),
         twap_oracle_program_id: Ids::twap_oracle_program(),
         authority: Ids::admin(),
+        swap_fee_bps: Balances::fee_tier(),
+        protocol_fee_bps: 0,
     };
 
     let message = public_transaction::Message::try_new(
         Ids::amm_program(),
-        vec![Ids::config()],
-        vec![],
+        vec![owner_id, config_id],
+        vec![current_nonce(state, owner_id)],
         instruction,
     )
     .unwrap();
 
-    let witness_set = public_transaction::WitnessSet::for_message(&message, &[]);
+    let witness_set = public_transaction::WitnessSet::for_message(&message, &[owner_key]);
 
     let tx = PublicTransaction::new(message, witness_set);
-    state.transition_from_public_transaction(&tx, 0, 0).unwrap();
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
+}
+
+/// The full set of PDAs an AMM instance (`(owner, nonce)` namespace) derives for the canonical
+/// A/B token pair. Only `config` and `pool` carry the namespace directly; everything downstream
+/// inherits it through `pool`.
+#[cfg(test)]
+struct Namespace {
+    config: AccountId,
+    pool: AccountId,
+    vault_a: AccountId,
+    vault_b: AccountId,
+    lp_def: AccountId,
+    lp_lock: AccountId,
+    current_tick: AccountId,
+}
+
+#[cfg(test)]
+fn namespace_for(owner: AccountId, nonce: [u8; 32]) -> Namespace {
+    let config = amm_core::compute_config_pda(Ids::amm_program(), owner, nonce);
+    let pool = amm_core::compute_pool_pda(
+        Ids::amm_program(),
+        config,
+        Ids::token_a_definition(),
+        Ids::token_b_definition(),
+    );
+    Namespace {
+        config,
+        pool,
+        vault_a: amm_core::compute_vault_pda(Ids::amm_program(), pool, Ids::token_a_definition()),
+        vault_b: amm_core::compute_vault_pda(Ids::amm_program(), pool, Ids::token_b_definition()),
+        lp_def: amm_core::compute_liquidity_token_pda(Ids::amm_program(), pool),
+        lp_lock: amm_core::compute_lp_lock_holding_pda(Ids::amm_program(), pool),
+        current_tick: twap_oracle_core::compute_current_tick_account_pda(
+            Ids::twap_oracle_program(),
+            pool,
+        ),
+    }
+}
+
+/// Creates the A/B pool of a specific namespace via `NewDefinition`, minting the initial LP to
+/// `lp_key`'s account. Mirrors [`try_execute_new_definition`] but targets an arbitrary instance's
+/// PDAs so the isolation test can populate two instances independently.
+#[cfg(test)]
+fn execute_new_definition_in(
+    state: &mut V03State,
+    ns: &Namespace,
+    lp_key: &PrivateKey,
+) -> Result<(), LeeError> {
+    let lp_id = AccountId::from(&PublicKey::new_from_private_key(lp_key));
+    let instruction = amm_core::Instruction::NewDefinition {
+        token_a_amount: Balances::vault_a_init(),
+        token_b_amount: Balances::vault_b_init(),
+        deadline: u64::MAX,
+    };
+
+    let message = public_transaction::Message::try_new(
+        Ids::amm_program(),
+        vec![
+            ns.config,
+            ns.pool,
+            ns.vault_a,
+            ns.vault_b,
+            ns.lp_def,
+            ns.lp_lock,
+            Ids::user_a(),
+            Ids::user_b(),
+            lp_id,
+            ns.current_tick,
+            CLOCK_01_PROGRAM_ACCOUNT_ID,
+        ],
+        vec![
+            current_nonce(state, Ids::user_a()),
+            current_nonce(state, Ids::user_b()),
+            current_nonce(state, lp_id),
+        ],
+        instruction,
+    )
+    .unwrap();
+
+    let witness_set = public_transaction::WitnessSet::for_message(
+        &message,
+        &[&Keys::user_a(), &Keys::user_b(), lp_key],
+    );
+    let tx = PublicTransaction::new(message, witness_set);
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
+}
+
+/// Builds a fungible token holding account for `definition_id` with the given balance.
+#[cfg(test)]
+fn fungible_holding(definition_id: AccountId, balance: u128) -> Account {
+    Account {
+        program_owner: Ids::token_program(),
+        balance: 0_u128,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id,
+            balance,
+        }),
+        nonce: Nonce(0),
+    }
 }
 
 #[cfg(test)]
@@ -1471,7 +1701,10 @@ fn execute_create_price_observations(
 
     let witness_set = public_transaction::WitnessSet::for_message(&message, &[]);
     let tx = PublicTransaction::new(message, witness_set);
-    state.transition_from_public_transaction(&tx, 0, 0)
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
 }
 
 #[cfg(test)]
@@ -1496,7 +1729,10 @@ fn execute_create_oracle_price_account(
 
     let witness_set = public_transaction::WitnessSet::for_message(&message, &[]);
     let tx = PublicTransaction::new(message, witness_set);
-    state.transition_from_public_transaction(&tx, 0, 0)
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
 }
 
 #[cfg(test)]
@@ -1529,7 +1765,7 @@ fn state_with_pool_created_via_new_definition() -> V03State {
     let mut state = state_for_amm_tests_with_new_def();
     state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
     state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
-    execute_new_definition(&mut state, Balances::fee_tier());
+    execute_new_definition(&mut state);
     state
 }
 
@@ -1635,6 +1871,173 @@ fn amm_initialize_creates_config_account() {
     assert_eq!(config.authority, Ids::admin());
 }
 
+/// One owner opens multiple isolated instances via distinct `nonce`s, both succeeding end to
+/// end through the guest.
+///
+/// Under v0.2.4 the first initialize also claimed the fresh owner into the AMM as a namespace
+/// marker. v0.2.5 acquires ownership only on a data write and forbids an unowned account from
+/// carrying data, so that marker is no longer expressible and the owner is simply echoed both
+/// times. Nothing read it — squat-resistance is the owner's signature, pinned by
+/// `amm_initialize_requires_owner_signature` — and dropping it means an everyday wallet can
+/// now open a namespace, where before the owner had to be a fresh dedicated account.
+#[test]
+fn amm_same_owner_multiple_instances_via_nonce() {
+    let mut state = V03State::new();
+    deploy_programs(&mut state);
+
+    let owner_key = Keys::amm_owner();
+    let owner_id = Ids::amm_owner();
+    let amm = Ids::amm_program();
+
+    let cfg0 = amm_core::compute_config_pda(amm, owner_id, [0; 32]);
+    let cfg1 = amm_core::compute_config_pda(amm, owner_id, [1; 32]);
+    assert_ne!(
+        cfg0, cfg1,
+        "different nonces must yield different config PDAs"
+    );
+
+    // First instance: the owner signs and is echoed untouched.
+    execute_initialize_for(&mut state, &owner_key, [0; 32], cfg0)
+        .expect("first initialize (fresh owner) must succeed");
+    assert_eq!(
+        state.get_account_by_id(owner_id).program_owner,
+        AccountId::default(),
+        "the owner is a signer, not a state holder: initialize must leave it unowned"
+    );
+
+    // Second instance under the SAME owner, different nonce.
+    execute_initialize_for(&mut state, &owner_key, [1; 32], cfg1)
+        .expect("second initialize (same owner, new nonce) must succeed");
+
+    // Both instances exist, are AMM-owned, and are independent.
+    assert_eq!(state.get_account_by_id(cfg0).program_owner, amm);
+    assert_eq!(state.get_account_by_id(cfg1).program_owner, amm);
+    let c0 = amm_core::AmmConfig::try_from(&state.get_account_by_id(cfg0).data)
+        .expect("instance 0 config must decode");
+    let c1 = amm_core::AmmConfig::try_from(&state.get_account_by_id(cfg1).data)
+        .expect("instance 1 config must decode");
+    assert_eq!(c0.token_program_id, Ids::token_program());
+    assert_eq!(c1.token_program_id, Ids::token_program());
+}
+
+#[test]
+fn amm_initialize_requires_owner_signature() {
+    // Squat-resistance: nobody can claim a namespace (and set its program IDs) under an owner
+    // account they do not control. Declaring the owner without signing for it must be rejected.
+    let mut state = V03State::new();
+    deploy_programs(&mut state);
+
+    let owner_id = Ids::amm_owner();
+    let config_id = amm_core::compute_config_pda(Ids::amm_program(), owner_id, TEST_NONCE);
+    let instruction = amm_core::Instruction::Initialize {
+        nonce: TEST_NONCE,
+        token_program_id: Ids::token_program(),
+        twap_oracle_program_id: Ids::twap_oracle_program(),
+        authority: Ids::admin(),
+        swap_fee_bps: Balances::fee_tier(),
+        protocol_fee_bps: 0,
+    };
+
+    // The owner account is declared, but no signature (and no nonce) is supplied for it.
+    let message = public_transaction::Message::try_new(
+        Ids::amm_program(),
+        vec![owner_id, config_id],
+        vec![],
+        instruction,
+    )
+    .unwrap();
+    let witness_set = public_transaction::WitnessSet::for_message(&message, &[]);
+    let tx = PublicTransaction::new(message, witness_set);
+
+    assert!(matches!(
+        state.transition_from_public_transaction(&tx, 0, 0),
+        Err(LeeError::ProgramExecutionFailed(_))
+    ));
+
+    // The config PDA was not created.
+    assert_eq!(state.get_account_by_id(config_id), Account::default());
+}
+
+#[test]
+fn amm_two_namespaces_same_token_pair_are_isolated() {
+    // One deployment, one token pair, two different owners → two fully independent AMM instances.
+    let mut state = V03State::new();
+    deploy_programs(&mut state);
+    state.force_insert_account(
+        Ids::token_a_definition(),
+        Accounts::token_a_definition_account(),
+    );
+    state.force_insert_account(
+        Ids::token_b_definition(),
+        Accounts::token_b_definition_account(),
+    );
+    // Fund the shared depositors generously enough to seed both pools and still swap afterwards.
+    state.force_insert_account(
+        Ids::user_a(),
+        fungible_holding(Ids::token_a_definition(), 30_000),
+    );
+    state.force_insert_account(
+        Ids::user_b(),
+        fungible_holding(Ids::token_b_definition(), 30_000),
+    );
+    advance_clock(&mut state, 0);
+
+    let ns0 = namespace_for(Ids::amm_owner(), TEST_NONCE);
+    let ns1 = namespace_for(Ids::amm_owner_b(), TEST_NONCE);
+
+    // Every root and derived PDA differs between the two instances.
+    assert_ne!(ns0.config, ns1.config);
+    assert_ne!(ns0.pool, ns1.pool);
+    assert_ne!(ns0.vault_a, ns1.vault_a);
+    assert_ne!(ns0.vault_b, ns1.vault_b);
+    assert_ne!(ns0.lp_def, ns1.lp_def);
+    assert_ne!(ns0.current_tick, ns1.current_tick);
+    // Instance 0 is the canonical namespace the standard helpers target.
+    assert_eq!(ns0.config, Ids::config());
+    assert_eq!(ns0.pool, Ids::pool_definition());
+
+    execute_initialize_for(&mut state, &Keys::amm_owner(), TEST_NONCE, ns0.config).unwrap();
+    execute_initialize_for(&mut state, &Keys::amm_owner_b(), TEST_NONCE, ns1.config).unwrap();
+
+    // Both configs exist as distinct AMM-owned accounts.
+    assert_eq!(
+        state.get_account_by_id(ns0.config).program_owner,
+        Ids::amm_program()
+    );
+    assert_eq!(
+        state.get_account_by_id(ns1.config).program_owner,
+        Ids::amm_program()
+    );
+    assert_ne!(state.get_account_by_id(ns0.config), Account::default());
+
+    // Create the same A/B pool in each instance (distinct LP recipients: they hold distinct LP
+    // definitions).
+    execute_new_definition_in(&mut state, &ns0, &Keys::user_lp()).unwrap();
+    execute_new_definition_in(&mut state, &ns1, &Keys::admin()).unwrap();
+
+    // Both pools now exist and are separate accounts holding the same opening reserves.
+    let ns0_pool_created = pool_definition(&state.get_account_by_id(ns0.pool));
+    let ns1_pool_created = pool_definition(&state.get_account_by_id(ns1.pool));
+    assert_eq!(ns0_pool_created.reserve_a, Balances::vault_a_init());
+    assert_eq!(ns1_pool_created.reserve_a, Balances::vault_a_init());
+
+    // Snapshot instance 1 before operating on instance 0.
+    let ns1_pool_before = state.get_account_by_id(ns1.pool);
+    let ns1_vault_a_before = state.get_account_by_id(ns1.vault_a);
+    let ns1_vault_b_before = state.get_account_by_id(ns1.vault_b);
+
+    // Swap in instance 0 only.
+    execute_swap_a_to_b(&mut state, 1_000, 1);
+
+    // Instance 0's reserves moved…
+    let ns0_pool_after = pool_definition(&state.get_account_by_id(ns0.pool));
+    assert_ne!(ns0_pool_after.reserve_a, ns0_pool_created.reserve_a);
+    // …while instance 1's pool and vaults are byte-for-byte untouched.
+    assert_eq!(state.get_account_by_id(ns1.pool), ns1_pool_before);
+    assert_eq!(state.get_account_by_id(ns1.vault_a), ns1_vault_a_before);
+    assert_eq!(state.get_account_by_id(ns1.vault_b), ns1_vault_b_before);
+}
+
 #[cfg(test)]
 fn execute_update_config(
     state: &mut V03State,
@@ -1654,12 +2057,45 @@ fn execute_update_config(
 
     let witness_set = public_transaction::WitnessSet::for_message(&message, &[signer]);
     let tx = PublicTransaction::new(message, witness_set);
-    state.transition_from_public_transaction(&tx, 0, 0)
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
 }
 
 fn config_data(state: &V03State) -> amm_core::AmmConfig {
     amm_core::AmmConfig::try_from(&state.get_account_by_id(Ids::config()).data)
         .expect("config account must hold a valid AmmConfig")
+}
+
+/// Submits a `WithdrawProtocolFees` draining `amount` of `protocol_holding`'s token to
+/// `destination`. Account order mirrors the guest: config, protocol-fee holding (mut), destination
+/// (mut), authority (signs). `signer` must be the config's admin authority.
+#[cfg(test)]
+fn execute_withdraw_protocol_fees(
+    state: &mut V03State,
+    signer: &PrivateKey,
+    protocol_holding: AccountId,
+    destination: AccountId,
+    amount: u128,
+) -> Result<(), LeeError> {
+    let signer_id = AccountId::from(&PublicKey::new_from_private_key(signer));
+    let instruction = amm_core::Instruction::WithdrawProtocolFees { amount };
+
+    let message = public_transaction::Message::try_new(
+        Ids::amm_program(),
+        vec![Ids::config(), protocol_holding, destination, signer_id],
+        vec![current_nonce(state, signer_id)],
+        instruction,
+    )
+    .unwrap();
+
+    let witness_set = public_transaction::WitnessSet::for_message(&message, &[signer]);
+    let tx = PublicTransaction::new(message, witness_set);
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
 }
 
 fn initialized_amm_state() -> V03State {
@@ -1872,19 +2308,16 @@ fn amm_create_price_observations_without_current_tick_account_fails() {
 /// Advances the canonical 1-block clock to `timestamp` by writing the clock account directly into
 /// state. `RecordTick` reads this account (`CLOCK_01_PROGRAM_ACCOUNT_ID`), so the TWAP tests use it
 /// to simulate the passage of time between observations.
-///
-/// rc6 moved the clock program out of `nssa` into the separate system-programs crate (gated behind
-/// the guest-building `artifacts` feature), so the clock can no longer be ticked by submitting a
-/// real clock transaction here. Instead we set the account state directly via
-/// `force_insert_account`, matching how the upstream rc6 state-machine tests seed accounts.
 #[cfg(test)]
 fn advance_clock(state: &mut V03State, timestamp: u64) {
+    let clock_id = CLOCK_01_PROGRAM_ACCOUNT_ID;
     let data = ClockAccountData {
         block_id: 0,
         timestamp,
     }
     .to_bytes();
     let clock_account = Account {
+        program_owner: clock_id,
         data: Data::try_from(data).expect("clock account data fits"),
         ..Account::default()
     };
@@ -1914,7 +2347,10 @@ fn execute_record_tick(state: &mut V03State, window_duration: u64) -> Result<(),
 
     let witness_set = public_transaction::WitnessSet::for_message(&message, &[]);
     let tx = PublicTransaction::new(message, witness_set);
-    state.transition_from_public_transaction(&tx, 0, 0)
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
 }
 
 #[cfg(test)]
@@ -1981,7 +2417,10 @@ fn execute_publish_price(state: &mut V03State, window_duration: u64) -> Result<(
 
     let witness_set = public_transaction::WitnessSet::for_message(&message, &[]);
     let tx = PublicTransaction::new(message, witness_set);
-    state.transition_from_public_transaction(&tx, 0, 0)
+    // v0.2.5 returns the transaction's emitted events; these helpers report success only.
+    state
+        .transition_from_public_transaction(&tx, 0, 0)
+        .map(|_events| ())
 }
 
 /// Builds a state whose pool feed already holds several observations: creates the observations
@@ -2075,7 +2514,7 @@ fn amm_twap_observations_accumulate_across_swaps_and_yield_time_weighted_average
             obs.entries[written_index].tick_cumulative, expected_cumulative,
             "cumulative must advance by tick × elapsed_ms"
         );
-        // last_recorded_tick tracks the raw tick for the next delta computation.
+        // Within the clamp, the recorded (clamped) tick equals the live tick.
         assert_eq!(obs.last_recorded_tick, current_tick);
 
         snapshots.push((now, current_tick, expected_cumulative));
@@ -2433,7 +2872,7 @@ fn amm_new_definition_uninitialized_pool() {
     state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
     state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
 
-    execute_new_definition(&mut state, Balances::fee_tier());
+    execute_new_definition(&mut state);
 
     assert_eq!(
         state.get_account_by_id(Ids::pool_definition()),
@@ -2488,7 +2927,7 @@ fn amm_new_definition_without_user_lp_authorization_fails() {
     state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
     state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
 
-    let result = try_execute_new_definition(&mut state, Balances::fee_tier(), false);
+    let result = try_execute_new_definition(&mut state, false);
 
     assert!(matches!(result, Err(LeeError::ProgramExecutionFailed(_))));
     assert_eq!(
@@ -2530,7 +2969,7 @@ fn amm_new_definition_precreated_user_lp_unsigned_fails() {
     state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
     state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
 
-    let result = try_execute_new_definition(&mut state, Balances::fee_tier(), false);
+    let result = try_execute_new_definition(&mut state, false);
 
     assert!(matches!(result, Err(LeeError::ProgramExecutionFailed(_))));
     assert_eq!(
@@ -2552,75 +2991,6 @@ fn amm_new_definition_precreated_user_lp_unsigned_fails() {
     assert_eq!(
         state.get_account_by_id(Ids::lp_lock_holding()),
         Account::default()
-    );
-    assert_eq!(
-        state.get_account_by_id(Ids::user_lp()),
-        Accounts::user_lp_holding_init_zero()
-    );
-}
-
-#[test]
-fn amm_new_definition_supports_all_fee_tiers() {
-    for fees in [
-        FEE_TIER_BPS_1,
-        FEE_TIER_BPS_5,
-        FEE_TIER_BPS_30,
-        FEE_TIER_BPS_100,
-    ] {
-        let mut state = state_for_amm_tests_with_new_def();
-        state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
-        state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
-
-        execute_new_definition(&mut state, fees);
-
-        let pool_definition =
-            PoolDefinition::try_from(&state.get_account_by_id(Ids::pool_definition()).data)
-                .expect("new definition should create a valid pool");
-        assert_eq!(pool_definition.fees, fees);
-    }
-}
-
-#[test]
-fn amm_new_definition_rejects_unsupported_fee_tier_transaction() {
-    let mut state = state_for_amm_tests_with_precreated_user_lp_for_new_def();
-    state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
-    state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
-    state.force_insert_account(
-        Ids::pool_definition(),
-        Accounts::pool_definition_zero_supply_reinitializable(),
-    );
-    state.force_insert_account(
-        Ids::token_lp_definition(),
-        Accounts::token_lp_definition_reinitializable(),
-    );
-
-    // `user_holding_lp` is signed so the rejection isolates the unsupported fee tier.
-    let result = try_execute_new_definition(&mut state, 2, true);
-
-    assert!(matches!(result, Err(LeeError::ProgramExecutionFailed(_))));
-    assert_eq!(
-        state.get_account_by_id(Ids::pool_definition()),
-        Accounts::pool_definition_zero_supply_reinitializable()
-    );
-    assert_eq!(
-        state.get_account_by_id(Ids::vault_a()),
-        Accounts::vault_a_reinitializable()
-    );
-    assert_eq!(
-        state.get_account_by_id(Ids::vault_b()),
-        Accounts::vault_b_reinitializable()
-    );
-    assert_eq!(
-        state.get_account_by_id(Ids::token_lp_definition()),
-        Accounts::token_lp_definition_reinitializable()
-    );
-    assert_eq!(
-        state.get_account_by_id(Ids::user_a()),
-        Accounts::user_a_holding()
-    );
-    assert_eq!(
-        state.get_account_by_id(Ids::user_b()),
-        Accounts::user_b_holding()
     );
     assert_eq!(
         state.get_account_by_id(Ids::user_lp()),
@@ -2727,6 +3097,7 @@ fn amm_swap_b_to_a() {
             Ids::user_a(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_b(),
         ],
         vec![Nonce(0)],
         instruction,
@@ -2781,6 +3152,7 @@ fn amm_swap_a_to_b() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![Nonce(0)],
         instruction,
@@ -2852,6 +3224,7 @@ fn amm_swap_exact_output_refreshes_current_tick() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![Nonce(0)],
         instruction,
@@ -2923,6 +3296,7 @@ fn amm_swap_exact_output_b_to_a_signs_only_input() {
             Ids::user_a(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_b(),
         ],
         vec![Nonce(0)],
         instruction,
@@ -3001,6 +3375,7 @@ fn amm_swap_exact_input_requires_input_signature() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![],
         instruction,
@@ -3040,6 +3415,7 @@ fn amm_swap_exact_input_rejects_when_only_output_holding_signed() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![Nonce(0)],
         instruction,
@@ -3077,6 +3453,7 @@ fn amm_swap_exact_output_requires_input_signature() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![],
         instruction,
@@ -3116,6 +3493,7 @@ fn amm_swap_exact_output_rejects_when_only_output_holding_signed() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![Nonce(0)],
         instruction,
@@ -3174,7 +3552,8 @@ fn amm_fee_accumulates_across_multiple_swaps_and_pays_out_on_remove() {
     let pool_before_remove = pool_definition(&state.get_account_by_id(Ids::pool_definition()));
     assert_eq!(pool_before_remove.reserve_a, 4_060);
     assert_eq!(pool_before_remove.reserve_b, 3_085);
-    assert_eq!(pool_before_remove.fees, Balances::fee_tier());
+    // The swap fee is instance-wide now (AmmConfig::swap_fee_bps), not stored on the pool.
+    assert_eq!(config_data(&state).swap_fee_bps, Balances::fee_tier());
 
     let vault_a_before_remove = fungible_balance(&state.get_account_by_id(Ids::vault_a()));
     let vault_b_before_remove = fungible_balance(&state.get_account_by_id(Ids::vault_b()));
@@ -3215,6 +3594,106 @@ fn amm_fee_accumulates_across_multiple_swaps_and_pays_out_on_remove() {
     );
 }
 
+/// End-to-end: with a nonzero protocol fee, a swap diverts the protocol's cut of the swap fee into
+/// the instance's (lazily created) protocol-fee holding — through the zkVM + the chained token
+/// transfer — while the trader's output and the reserve==vault invariant are preserved.
+#[test]
+fn amm_swap_diverts_protocol_fee_to_the_protocol_holding() {
+    let mut state = state_for_amm_tests();
+    // 50% of the swap fee accrues to the protocol.
+    state.force_insert_account(Ids::config(), Accounts::config_with_protocol_fee(5_000));
+
+    // Swap 4000 A -> B at 30 bps on the 5000/2500 pool: effective in = 3988, swap fee = 12, output
+    // = 1109, protocol cut (50% of 12) = 6.
+    execute_swap_a_to_b(&mut state, 4_000, 200);
+
+    // The protocol's cut left the input (Token A) vault for the Token A protocol-fee holding, which
+    // the chained transfer created on first use.
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a())),
+        6
+    );
+
+    // The input reserve grew by the input NET of the protocol cut (5000 + 4000 - 6); the output
+    // side is untouched by the protocol fee. reserve == vault still holds on both sides.
+    let pool = pool_definition(&state.get_account_by_id(Ids::pool_definition()));
+    assert_eq!(pool.reserve_a, 8_994);
+    assert_eq!(pool.reserve_b, 1_391);
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::vault_a())),
+        pool.reserve_a
+    );
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::vault_b())),
+        pool.reserve_b
+    );
+
+    // The trader paid the full 4000 and received the full 1109 — the protocol cut came out of the
+    // LPs' share of the fee, not the trade.
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::user_a())),
+        6_000
+    );
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::user_b())),
+        11_109
+    );
+}
+
+/// End-to-end: accrued protocol fees can be withdrawn by the admin authority (and only the admin),
+/// moving them from the protocol-fee holding to a destination holding through the zkVM.
+#[test]
+fn amm_withdraw_protocol_fees_moves_accrued_fees_and_is_admin_gated() {
+    let mut state = state_for_amm_tests();
+    state.force_insert_account(Ids::config(), Accounts::config_with_protocol_fee(5_000));
+
+    // Accrue a protocol fee (6 Token A) via a swap.
+    execute_swap_a_to_b(&mut state, 4_000, 200);
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a())),
+        6
+    );
+
+    // A non-admin cannot withdraw: user_b signs (distinct from the destination), but the config
+    // authority is the admin — the guest rejects it and nothing moves.
+    let not_admin = execute_withdraw_protocol_fees(
+        &mut state,
+        &Keys::user_b(),
+        Ids::protocol_fee_holding_a(),
+        Ids::user_a(),
+        6,
+    );
+    assert!(matches!(
+        not_admin,
+        Err(LeeError::ProgramExecutionFailed(_))
+    ));
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a())),
+        6
+    );
+
+    // The admin withdraws the accrued fee to the Token A holding (user_a).
+    let user_a_before = fungible_balance(&state.get_account_by_id(Ids::user_a()));
+    execute_withdraw_protocol_fees(
+        &mut state,
+        &Keys::admin(),
+        Ids::protocol_fee_holding_a(),
+        Ids::user_a(),
+        6,
+    )
+    .unwrap();
+
+    // The protocol holding is drained to zero and the destination received exactly the accrued fee.
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a())),
+        0
+    );
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::user_a())),
+        user_a_before + 6
+    );
+}
+
 #[test]
 fn amm_swap_rejects_expired_deadline() {
     let mut state = state_for_amm_tests();
@@ -3239,6 +3718,7 @@ fn amm_swap_rejects_expired_deadline() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![Nonce(0)],
         instruction,
@@ -3277,6 +3757,7 @@ fn amm_swap_exact_output_rejects_expired_deadline() {
             Ids::user_b(),
             Ids::current_tick_account(),
             CLOCK_01_PROGRAM_ACCOUNT_ID,
+            Ids::protocol_fee_holding_a(),
         ],
         vec![current_nonce(&state, Ids::user_a())],
         instruction,
@@ -3387,7 +3868,6 @@ fn amm_new_definition_rejects_expired_deadline() {
     let instruction = amm_core::Instruction::NewDefinition {
         token_a_amount: Balances::vault_a_init(),
         token_b_amount: Balances::vault_b_init(),
-        fees: amm_core::FEE_TIER_BPS_30,
         deadline: deadline_ms,
     };
 
@@ -3472,4 +3952,1737 @@ fn amm_add_liquidity_after_fee_accrual() {
         fungible_total_supply(&state.get_account_by_id(Ids::token_lp_definition())),
         6_437
     );
+}
+
+fn amm_program_instance() -> Program {
+    Program::new(amm_methods::AMM_ELF.to_vec().into()).expect("valid amm ELF")
+}
+
+fn token_program_instance() -> Program {
+    Program::new(token_methods::TOKEN_ELF.to_vec().into()).expect("valid token ELF")
+}
+
+fn twap_oracle_program_instance() -> Program {
+    Program::new(twap_oracle_methods::TWAP_ORACLE_ELF.to_vec().into())
+        .expect("valid twap oracle ELF")
+}
+
+fn amm_with_deps() -> ProgramWithDependencies {
+    ProgramWithDependencies::new(
+        amm_program_instance(),
+        Ids::amm_program(),
+        HashMap::from([
+            (Ids::token_program(), token_program_instance()),
+            (Ids::twap_oracle_program(), twap_oracle_program_instance()),
+        ]),
+    )
+}
+
+#[test]
+fn amm_swap_a_to_b_private_user_holding() {
+    let mut state = state_for_amm_tests();
+
+    let user_a_ask = PrivateKeys::user_a_ask();
+    let user_a_nsk = NullifierSecretKey::from(&user_a_ask);
+    let user_a_vpk = PrivateKeys::user_a_vpk();
+    let user_a_id = PrivateKeys::user_a_id();
+    let user_a_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_a_definition(),
+            balance: Balances::user_a_init(),
+        }),
+        nonce: Nonce::private_account_nonce_init(&user_a_id),
+    };
+    state = state.with_private_accounts([(
+        Commitment::new(&user_a_id, &user_a_account),
+        Nullifier::for_account_initialization(&user_a_id),
+    )]);
+    let membership_proof = state
+        .get_proof_for_commitment(&Commitment::new(&user_a_id, &user_a_account))
+        .expect("user_a's commitment must be in the set");
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let user_a_pre = AccountWithMetadata::new(user_a_account, true, user_a_id);
+    // The output recipient only receives: `user_output_holding` is `#[account(mut)]`, not a
+    // signer. Passing it unauthorized keeps this test honest about the minimal signer set.
+    let user_b_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_b()), false, Ids::user_b());
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+    // Token A is the swap input, so the Token A protocol-fee holding is the one the swap may
+    // credit. It is uninitialized here — `protocol_fee_bps` is 0 in these fixtures.
+    let protocol_fee_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::protocol_fee_holding_a()),
+        false,
+        Ids::protocol_fee_holding_a(),
+    );
+
+    let instruction = amm_core::Instruction::SwapExactInput {
+        swap_amount_in: Balances::swap_amount_in(),
+        min_amount_out: Balances::swap_min_out(),
+        deadline: u64::MAX,
+    };
+
+    let (output, proof) = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            user_a_pre,
+            user_b_pre,
+            current_tick_pre,
+            clock_pre,
+            protocol_fee_holding_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_update_identity(user_a_ask, &user_a_vpk, membership_proof),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect("SwapExactInput with a private user holding must succeed now that the clock account is properly owned");
+
+    // The private input holding is the only authorizing party — no public nonces, no keys.
+    let message = Message::from_circuit_output(vec![], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        state.get_account_by_id(Ids::pool_definition()),
+        Accounts::pool_definition_swap_2()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_a()),
+        Accounts::vault_a_swap_2()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_b()),
+        Accounts::vault_b_swap_2()
+    );
+    // user_b is credited without signing, so it matches the public-swap fixture exactly —
+    // nonce included.
+    assert_eq!(
+        state.get_account_by_id(Ids::user_b()),
+        Accounts::user_b_holding_swap_2()
+    );
+
+    let user_a_nonce_after =
+        Nonce::private_account_nonce_init(&user_a_id).private_account_nonce_increment(&user_a_nsk);
+    let new_user_a_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_a_definition(),
+            balance: Balances::user_a_swap_2(),
+        }),
+        nonce: user_a_nonce_after,
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&user_a_id, &new_user_a_account))
+        .is_some());
+}
+
+/// Swap that pays out to a brand-new `PrivateForeignInit` destination is still not expressible on
+/// v0.2.4 — but no longer for the signer reason (PR #621 authorizes foreign-init). It is now
+/// blocked by AMM's own program-level precondition that the output holding must already be owned
+/// by the configured Token Program (i.e. already initialized). **[Open — Programs]**
+#[test]
+fn amm_swap_a_to_b_private_unauthorized_destination_is_not_expressible() {
+    let state = state_for_amm_tests();
+
+    let user_b_npk = PrivateKeys::user_b_npk();
+    let user_b_vpk = PrivateKeys::user_b_vpk();
+    let user_b_id = PrivateKeys::user_b_id();
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let user_a_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_a()), true, Ids::user_a());
+    // Foreign-init destination pre-state is authorized on v0.2.4 (PR #621); the swap is still
+    // rejected, but by AMM's destination-must-already-exist precondition below.
+    let user_b_pre = AccountWithMetadata::new(Account::default(), true, user_b_id);
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+    // Token A is the swap input, so the Token A protocol-fee holding is the one the swap may
+    // credit. It is uninitialized here — `protocol_fee_bps` is 0 in these fixtures.
+    let protocol_fee_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::protocol_fee_holding_a()),
+        false,
+        Ids::protocol_fee_holding_a(),
+    );
+
+    let instruction = amm_core::Instruction::SwapExactInput {
+        swap_amount_in: Balances::swap_amount_in(),
+        min_amount_out: Balances::swap_min_out(),
+        deadline: u64::MAX,
+    };
+
+    let result = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            user_a_pre,
+            user_b_pre,
+            current_tick_pre,
+            clock_pre,
+            protocol_fee_holding_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_foreign_init_identity(user_b_npk, &user_b_vpk, state.commitment_root()),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    );
+
+    let err = result.expect_err(
+        "SwapExactInput paying out to a brand-new destination must be rejected: AMM requires the \
+         output holding to already be owned by the configured Token Program",
+    );
+    let message = format!("{err:?}");
+    assert!(
+        message.contains("must be owned by the configured Token Program"),
+        "expected AMM's destination-must-already-exist precondition on user_holding_b, got a \
+         different error: {message}"
+    );
+}
+
+/// Swap that pays out to `PrivateAuthorizedInit` is prohibited. Payment
+/// is only permitted to already initialized accounts.
+#[test]
+fn amm_swap_a_to_b_private_authorized_init_destination_is_not_expressible() {
+    let state = state_for_amm_tests();
+
+    let user_b_ask = PrivateKeys::user_b_ask();
+    let user_b_vpk = PrivateKeys::user_b_vpk();
+    let user_b_id = PrivateKeys::user_b_id();
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let user_a_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_a()), true, Ids::user_a());
+    let user_b_pre = AccountWithMetadata::new(Account::default(), true, user_b_id);
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+    // Token A is the swap input, so the Token A protocol-fee holding is the one the swap may
+    // credit. It is uninitialized here — `protocol_fee_bps` is 0 in these fixtures.
+    let protocol_fee_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::protocol_fee_holding_a()),
+        false,
+        Ids::protocol_fee_holding_a(),
+    );
+
+    let instruction = amm_core::Instruction::SwapExactInput {
+        swap_amount_in: Balances::swap_amount_in(),
+        min_amount_out: Balances::swap_min_out(),
+        deadline: u64::MAX,
+    };
+
+    let result = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            user_a_pre,
+            user_b_pre,
+            current_tick_pre,
+            clock_pre,
+            protocol_fee_holding_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_init_identity(user_b_ask, &user_b_vpk, state.commitment_root()),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    );
+
+    let err = result.expect_err(
+        "SwapExactInput must be rejected by the AMM program itself: user_holding_b must already \
+         be initialized and owned by the configured Token Program before any chained call or the \
+         privacy-preserving circuit is ever reached",
+    );
+    let message = format!("{err:?}");
+    assert!(
+        message.contains("User Token B holding must be owned by the configured Token Program"),
+        "expected the AMM program's own initialized-destination precondition, got a different \
+         error: {message}"
+    );
+}
+
+#[test]
+fn amm_swap_exact_output_private_user_holding() {
+    let mut state = state_for_amm_tests();
+
+    let user_a_ask = PrivateKeys::user_a_ask();
+    let user_a_nsk = NullifierSecretKey::from(&user_a_ask);
+    let user_a_vpk = PrivateKeys::user_a_vpk();
+    let user_a_id = PrivateKeys::user_a_id();
+    let user_a_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_a_definition(),
+            balance: Balances::user_a_init(),
+        }),
+        nonce: Nonce::private_account_nonce_init(&user_a_id),
+    };
+    state = state.with_private_accounts([(
+        Commitment::new(&user_a_id, &user_a_account),
+        Nullifier::for_account_initialization(&user_a_id),
+    )]);
+    let membership_proof = state
+        .get_proof_for_commitment(&Commitment::new(&user_a_id, &user_a_account))
+        .expect("user_a's commitment must be in the set");
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let user_a_pre = AccountWithMetadata::new(user_a_account, true, user_a_id);
+    // The output recipient only receives: `user_output_holding` is `#[account(mut)]`, not a
+    // signer. Passing it unauthorized keeps this test honest about the minimal signer set.
+    let user_b_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_b()), false, Ids::user_b());
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+    // Token A is the swap input, so the Token A protocol-fee holding is the one the swap may
+    // credit. It is uninitialized here — `protocol_fee_bps` is 0 in these fixtures.
+    let protocol_fee_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::protocol_fee_holding_a()),
+        false,
+        Ids::protocol_fee_holding_a(),
+    );
+
+    let instruction = amm_core::Instruction::SwapExactOutput {
+        exact_amount_out: Balances::swap_min_out(),
+        max_amount_in: Balances::swap_amount_in(),
+        deadline: u64::MAX,
+    };
+
+    let (output, proof) = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            user_a_pre,
+            user_b_pre,
+            current_tick_pre,
+            clock_pre,
+            protocol_fee_holding_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_update_identity(user_a_ask, &user_a_vpk, membership_proof),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect("SwapExactOutput with a private user holding must succeed now that the clock account is properly owned");
+
+    // The private input holding is the only authorizing party — no public nonces, no keys.
+    let message = Message::from_circuit_output(vec![], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    // exact_amount_out = 200 (token B), max_amount_in = 1_000 (token A cap), 30 bps fee, against
+    // the fresh pool's initial reserves (5_000 A / 2_500 B):
+    //   effective_in_min = ceil(5_000 * 200 / (2_500 - 200))     = ceil(1_000_000 / 2_300) = 435
+    //   deposit_amount   = ceil(435 * 10_000 / (10_000 - 30))    = ceil(4_350_000 / 9_970)  = 437
+    let deposit_amount = 437_u128;
+    let withdraw_amount = Balances::swap_min_out();
+
+    let pool = pool_definition(&state.get_account_by_id(Ids::pool_definition()));
+    assert_eq!(pool.reserve_a, Balances::vault_a_init() + deposit_amount);
+    assert_eq!(pool.reserve_b, Balances::vault_b_init() - withdraw_amount);
+    match TokenHolding::try_from(&state.get_account_by_id(Ids::vault_a()).data)
+        .expect("valid holding")
+    {
+        TokenHolding::Fungible { balance, .. } => {
+            assert_eq!(balance, Balances::vault_a_init() + deposit_amount);
+        }
+        TokenHolding::NftMaster { .. } | TokenHolding::NftPrintedCopy { .. } => {
+            panic!("expected Fungible vault holding")
+        }
+    }
+    match TokenHolding::try_from(&state.get_account_by_id(Ids::vault_b()).data)
+        .expect("valid holding")
+    {
+        TokenHolding::Fungible { balance, .. } => {
+            assert_eq!(balance, Balances::vault_b_init() - withdraw_amount);
+        }
+        TokenHolding::NftMaster { .. } | TokenHolding::NftPrintedCopy { .. } => {
+            panic!("expected Fungible vault holding")
+        }
+    }
+    // Credited without signing, so the nonce is untouched.
+    assert_eq!(
+        state.get_account_by_id(Ids::user_b()),
+        Account {
+            program_owner: Ids::token_program(),
+            balance: 0,
+            data: Data::from(&TokenHolding::Fungible {
+                definition_id: Ids::token_b_definition(),
+                balance: Balances::user_b_init() + withdraw_amount,
+            }),
+            nonce: Nonce(0),
+        }
+    );
+
+    let user_a_nonce_after =
+        Nonce::private_account_nonce_init(&user_a_id).private_account_nonce_increment(&user_a_nsk);
+    let new_user_a_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_a_definition(),
+            balance: Balances::user_a_init() - deposit_amount,
+        }),
+        nonce: user_a_nonce_after,
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&user_a_id, &new_user_a_account))
+        .is_some());
+}
+
+#[test]
+fn amm_add_liquidity_private_lp_holding() {
+    let mut state = state_for_amm_tests();
+
+    let user_lp_ask = PrivateKeys::user_lp_ask();
+    let user_lp_nsk = NullifierSecretKey::from(&user_lp_ask);
+    let user_lp_vpk = PrivateKeys::user_lp_vpk();
+    let user_lp_id = PrivateKeys::user_lp_id();
+    let user_lp_initial_balance = 500_u128;
+    let user_lp_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_lp_definition(),
+            balance: user_lp_initial_balance,
+        }),
+        nonce: Nonce::private_account_nonce_init(&user_lp_id),
+    };
+    state = state.with_private_accounts([(
+        Commitment::new(&user_lp_id, &user_lp_account),
+        Nullifier::for_account_initialization(&user_lp_id),
+    )]);
+    let membership_proof = state
+        .get_proof_for_commitment(&Commitment::new(&user_lp_id, &user_lp_account))
+        .expect("user_lp's commitment must be in the set");
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let token_lp_definition_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        false,
+        Ids::token_lp_definition(),
+    );
+    let user_a_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_a()), true, Ids::user_a());
+    let user_b_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_b()), true, Ids::user_b());
+    let user_lp_pre = AccountWithMetadata::new(user_lp_account, true, user_lp_id);
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+
+    let instruction = amm_core::Instruction::AddLiquidity {
+        min_amount_liquidity: Balances::add_min_lp(),
+        max_amount_to_add_token_a: Balances::add_max_a(),
+        max_amount_to_add_token_b: Balances::add_max_b(),
+        deadline: u64::MAX,
+    };
+
+    let (output, proof) = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            token_lp_definition_pre,
+            user_a_pre,
+            user_b_pre,
+            user_lp_pre,
+            current_tick_pre,
+            clock_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_update_identity(user_lp_ask, &user_lp_vpk, membership_proof),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect("AddLiquidity with a private LP holding must succeed now that the clock account is properly owned");
+
+    let message = Message::from_circuit_output(
+        vec![
+            current_nonce(&state, Ids::user_a()),
+            current_nonce(&state, Ids::user_b()),
+        ],
+        output,
+    );
+    let witness_set = WitnessSet::for_message(&message, proof, &[&Keys::user_a(), &Keys::user_b()]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        state.get_account_by_id(Ids::pool_definition()),
+        Accounts::pool_definition_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_a()),
+        Accounts::vault_a_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_b()),
+        Accounts::vault_b_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        Accounts::token_lp_definition_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::user_a()),
+        Accounts::user_a_holding_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::user_b()),
+        Accounts::user_b_holding_add()
+    );
+
+    // Minted LP = post-add total supply - pre-add total supply, independent of who holds it.
+    let minted_lp = Balances::token_lp_supply_add() - Balances::pool_lp_supply_init();
+    let user_lp_nonce_after = Nonce::private_account_nonce_init(&user_lp_id)
+        .private_account_nonce_increment(&user_lp_nsk);
+    let new_user_lp_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_lp_definition(),
+            balance: user_lp_initial_balance + minted_lp,
+        }),
+        nonce: user_lp_nonce_after,
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&user_lp_id, &new_user_lp_account))
+        .is_some());
+}
+
+#[test]
+fn amm_remove_liquidity_private_lp_holding() {
+    let mut state = state_for_amm_tests();
+
+    let user_lp_ask = PrivateKeys::user_lp_ask();
+    let user_lp_nsk = NullifierSecretKey::from(&user_lp_ask);
+    let user_lp_vpk = PrivateKeys::user_lp_vpk();
+    let user_lp_id = PrivateKeys::user_lp_id();
+    let user_lp_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_lp_definition(),
+            balance: Balances::remove_lp(),
+        }),
+        nonce: Nonce::private_account_nonce_init(&user_lp_id),
+    };
+    state = state.with_private_accounts([(
+        Commitment::new(&user_lp_id, &user_lp_account),
+        Nullifier::for_account_initialization(&user_lp_id),
+    )]);
+    let membership_proof = state
+        .get_proof_for_commitment(&Commitment::new(&user_lp_id, &user_lp_account))
+        .expect("user_lp's commitment must be in the set");
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let token_lp_definition_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        false,
+        Ids::token_lp_definition(),
+    );
+    let user_a_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_a()), false, Ids::user_a());
+    let user_b_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_b()), false, Ids::user_b());
+    let user_lp_pre = AccountWithMetadata::new(user_lp_account, true, user_lp_id);
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+
+    let instruction = amm_core::Instruction::RemoveLiquidity {
+        remove_liquidity_amount: Balances::remove_lp(),
+        min_amount_to_remove_token_a: Balances::remove_min_a(),
+        min_amount_to_remove_token_b: Balances::remove_min_b(),
+        deadline: u64::MAX,
+    };
+
+    let (output, proof) = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            token_lp_definition_pre,
+            user_a_pre,
+            user_b_pre,
+            user_lp_pre,
+            current_tick_pre,
+            clock_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_update_identity(user_lp_ask, &user_lp_vpk, membership_proof),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect("RemoveLiquidity with a private LP holding must succeed now that the clock account is properly owned");
+
+    let message = Message::from_circuit_output(vec![], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        state.get_account_by_id(Ids::pool_definition()),
+        Accounts::pool_definition_remove()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_a()),
+        Accounts::vault_a_remove()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_b()),
+        Accounts::vault_b_remove()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        Accounts::token_lp_definition_remove()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::user_a()),
+        Accounts::user_a_holding_remove()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::user_b()),
+        Accounts::user_b_holding_remove()
+    );
+
+    // user_lp burned its entire private balance (remove_liquidity_amount == its full holding).
+    let user_lp_nonce_after = Nonce::private_account_nonce_init(&user_lp_id)
+        .private_account_nonce_increment(&user_lp_nsk);
+    let new_user_lp_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_lp_definition(),
+            balance: 0,
+        }),
+        nonce: user_lp_nonce_after,
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&user_lp_id, &new_user_lp_account))
+        .is_some());
+}
+
+#[test]
+fn amm_remove_liquidity_private_new_user_holdings_is_not_expressible() {
+    let state = state_for_amm_tests();
+
+    let user_a_npk = PrivateKeys::user_a_npk();
+    let user_a_vpk = PrivateKeys::user_a_vpk();
+    let user_a_id = PrivateKeys::user_a_id();
+    let user_b_npk = PrivateKeys::user_b_npk();
+    let user_b_vpk = PrivateKeys::user_b_vpk();
+    let user_b_id = PrivateKeys::user_b_id();
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let token_lp_definition_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        false,
+        Ids::token_lp_definition(),
+    );
+    // Foreign-init destination pre-states are authorized on v0.2.4 (PR #621), matching the swap
+    // test above. Passing them unauthorized would make the circuit reject the transaction on its
+    // own, so removing AMM's guard below would leave this test negative for the wrong reason.
+    let user_a_pre = AccountWithMetadata::new(Account::default(), true, user_a_id);
+    let user_b_pre = AccountWithMetadata::new(Account::default(), true, user_b_id);
+    let user_lp_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::user_lp()),
+        true,
+        Ids::user_lp(),
+    );
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+
+    let instruction = amm_core::Instruction::RemoveLiquidity {
+        remove_liquidity_amount: Balances::remove_lp(),
+        min_amount_to_remove_token_a: Balances::remove_min_a(),
+        min_amount_to_remove_token_b: Balances::remove_min_b(),
+        deadline: u64::MAX,
+    };
+
+    let result = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            token_lp_definition_pre,
+            user_a_pre,
+            user_b_pre,
+            user_lp_pre,
+            current_tick_pre,
+            clock_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_foreign_init_identity(user_a_npk, &user_a_vpk, state.commitment_root()),
+            private_foreign_init_identity(user_b_npk, &user_b_vpk, state.commitment_root()),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    );
+
+    let err = result.expect_err(
+        "RemoveLiquidity must be rejected by the AMM program itself: user_holding_a/b must \
+         already be initialized and owned by the configured Token Program before any chained \
+         call or the privacy-preserving circuit is ever reached",
+    );
+    let message = format!("{err:?}");
+    assert!(
+        message.contains("User Token A holding must be owned by the configured Token Program"),
+        "expected the AMM program's own initialized-destination precondition, got a different \
+         error: {message}"
+    );
+}
+
+#[test]
+fn amm_add_liquidity_private_user_holdings() {
+    let mut state = state_for_amm_tests();
+
+    let user_a_ask = PrivateKeys::user_a_ask();
+    let user_a_nsk = NullifierSecretKey::from(&user_a_ask);
+    let user_a_vpk = PrivateKeys::user_a_vpk();
+    let user_a_id = PrivateKeys::user_a_id();
+    let user_a_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_a_definition(),
+            balance: Balances::user_a_init(),
+        }),
+        nonce: Nonce::private_account_nonce_init(&user_a_id),
+    };
+
+    let user_b_ask = PrivateKeys::user_b_ask();
+    let user_b_nsk = NullifierSecretKey::from(&user_b_ask);
+    let user_b_vpk = PrivateKeys::user_b_vpk();
+    let user_b_id = PrivateKeys::user_b_id();
+    let user_b_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_b_definition(),
+            balance: Balances::user_b_init(),
+        }),
+        nonce: Nonce::private_account_nonce_init(&user_b_id),
+    };
+
+    state = state.with_private_accounts([
+        (
+            Commitment::new(&user_a_id, &user_a_account),
+            Nullifier::for_account_initialization(&user_a_id),
+        ),
+        (
+            Commitment::new(&user_b_id, &user_b_account),
+            Nullifier::for_account_initialization(&user_b_id),
+        ),
+    ]);
+    let user_a_membership_proof = state
+        .get_proof_for_commitment(&Commitment::new(&user_a_id, &user_a_account))
+        .expect("user_a's commitment must be in the set");
+    let user_b_membership_proof = state
+        .get_proof_for_commitment(&Commitment::new(&user_b_id, &user_b_account))
+        .expect("user_b's commitment must be in the set");
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let token_lp_definition_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        false,
+        Ids::token_lp_definition(),
+    );
+    let user_a_pre = AccountWithMetadata::new(user_a_account, true, user_a_id);
+    let user_b_pre = AccountWithMetadata::new(user_b_account, true, user_b_id);
+    let user_lp_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::user_lp()),
+        false,
+        Ids::user_lp(),
+    );
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+
+    let instruction = amm_core::Instruction::AddLiquidity {
+        min_amount_liquidity: Balances::add_min_lp(),
+        max_amount_to_add_token_a: Balances::add_max_a(),
+        max_amount_to_add_token_b: Balances::add_max_b(),
+        deadline: u64::MAX,
+    };
+
+    let (output, proof) = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            token_lp_definition_pre,
+            user_a_pre,
+            user_b_pre,
+            user_lp_pre,
+            current_tick_pre,
+            clock_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_update_identity(user_a_ask, &user_a_vpk, user_a_membership_proof),
+            private_authorized_update_identity(user_b_ask, &user_b_vpk, user_b_membership_proof),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect("AddLiquidity with private deposit holdings must succeed now that the clock account is properly owned");
+
+    let message = Message::from_circuit_output(vec![], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        state.get_account_by_id(Ids::pool_definition()),
+        Accounts::pool_definition_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_a()),
+        Accounts::vault_a_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_b()),
+        Accounts::vault_b_add()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        Accounts::token_lp_definition_add()
+    );
+    // user_lp is public and already seeded by state_for_amm_tests() (Accounts::user_lp_holding(),
+    // balance Balances::user_lp_init()); it just receives the same minted LP as the all-public
+    // amm_add_liquidity test, landing on the same post-state.
+    assert_eq!(
+        state.get_account_by_id(Ids::user_lp()),
+        Accounts::user_lp_holding_add()
+    );
+
+    let user_a_nonce_after =
+        Nonce::private_account_nonce_init(&user_a_id).private_account_nonce_increment(&user_a_nsk);
+    let new_user_a_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_a_definition(),
+            balance: Balances::user_a_init() - Balances::add_max_a(),
+        }),
+        nonce: user_a_nonce_after,
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&user_a_id, &new_user_a_account))
+        .is_some());
+
+    let user_b_nonce_after =
+        Nonce::private_account_nonce_init(&user_b_id).private_account_nonce_increment(&user_b_nsk);
+    let new_user_b_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_b_definition(),
+            balance: Balances::user_b_init() - Balances::add_max_b(),
+        }),
+        nonce: user_b_nonce_after,
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&user_b_id, &new_user_b_account))
+        .is_some());
+}
+
+/// Initialized pool mints LP tokens to `PrivateAuthorizedInit`.
+#[test]
+fn amm_new_definition_private_initial_lp_holder() {
+    let mut state = state_for_amm_tests_with_new_def();
+    state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
+    state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
+
+    let user_lp_ask = PrivateKeys::user_lp_ask();
+    let user_lp_vpk = PrivateKeys::user_lp_vpk();
+    let user_lp_id = PrivateKeys::user_lp_id();
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let token_lp_definition_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        false,
+        Ids::token_lp_definition(),
+    );
+    let lp_lock_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::lp_lock_holding()),
+        false,
+        Ids::lp_lock_holding(),
+    );
+    let user_a_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_a()), true, Ids::user_a());
+    let user_b_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_b()), true, Ids::user_b());
+    let user_lp_pre = AccountWithMetadata::new(Account::default(), true, user_lp_id);
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+
+    let instruction = amm_core::Instruction::NewDefinition {
+        token_a_amount: Balances::vault_a_init(),
+        token_b_amount: Balances::vault_b_init(),
+        deadline: u64::MAX,
+    };
+
+    let (output, proof) = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            token_lp_definition_pre,
+            lp_lock_holding_pre,
+            user_a_pre,
+            user_b_pre,
+            user_lp_pre,
+            current_tick_pre,
+            clock_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_init_identity(user_lp_ask, &user_lp_vpk, state.commitment_root()),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect("NewDefinition with a private initial LP holder must succeed: the program's own precondition allows a fresh, authorized user_holding_lp");
+
+    let message = Message::from_circuit_output(
+        vec![
+            current_nonce(&state, Ids::user_a()),
+            current_nonce(&state, Ids::user_b()),
+        ],
+        output,
+    );
+    let witness_set = WitnessSet::for_message(&message, proof, &[&Keys::user_a(), &Keys::user_b()]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        state.get_account_by_id(Ids::pool_definition()),
+        Accounts::pool_definition_new_init()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_a()),
+        Accounts::vault_a_init()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::vault_b()),
+        Accounts::vault_b_init()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        Accounts::token_lp_definition_new_init()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::lp_lock_holding()),
+        Accounts::lp_lock_holding_new_init()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::user_a()),
+        Accounts::user_a_holding_new_init()
+    );
+    assert_eq!(
+        state.get_account_by_id(Ids::user_b()),
+        Accounts::user_b_holding_new_init()
+    );
+
+    let current_tick = state.get_account_by_id(Ids::current_tick_account());
+    assert_eq!(current_tick.program_owner, Ids::twap_oracle_program());
+    let tick_account = twap_oracle_core::CurrentTickAccount::try_from(&current_tick.data)
+        .expect("current tick account must hold a valid CurrentTickAccount");
+    let expected_tick = twap_oracle_core::price_to_tick(amm_core::spot_price_q64_64(
+        Balances::vault_a_init(),
+        Balances::vault_b_init(),
+    ));
+    assert_eq!(tick_account.tick, expected_tick);
+
+    // A fresh PrivateAuthorizedInit account's nonce starts at private_account_nonce_init, not
+    // incremented — this is its first-ever commitment, not an update to an existing one.
+    let new_user_lp_account = Account {
+        program_owner: Ids::token_program(),
+        balance: 0,
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_lp_definition(),
+            balance: Balances::lp_user_init(),
+        }),
+        nonce: Nonce::private_account_nonce_init(&user_lp_id),
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&user_lp_id, &new_user_lp_account))
+        .is_some());
+}
+
+/// Pool creation cannot mint the initial LP tokens to a foreign-init holder, and the round trip
+/// is worth recording: PR #621 made it expressible under v0.2.4 by giving a foreign-init
+/// pre-state `is_authorized == true`, which satisfied the guest's signer requirement on
+/// `user_holding_lp` without the holder consenting. v0.2.5 makes `is_authorized` match whether a
+/// credential was supplied, so the flag is `false` here and the guest correctly refuses.
+/// Minting the initial LP to a private holder requires their key — see
+/// `amm_new_definition_private_initial_lp_holder`, which uses `private_authorized_init_identity`.
+#[test]
+fn amm_new_definition_foreign_init_lp_holder_is_refused() {
+    let mut state = state_for_amm_tests_with_new_def();
+    state.force_insert_account(Ids::vault_a(), Accounts::vault_a_reinitializable());
+    state.force_insert_account(Ids::vault_b(), Accounts::vault_b_reinitializable());
+
+    let user_lp_npk = PrivateKeys::user_lp_npk();
+    let user_lp_vpk = PrivateKeys::user_lp_vpk();
+    let user_lp_id = PrivateKeys::user_lp_id();
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let pool_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::pool_definition()),
+        false,
+        Ids::pool_definition(),
+    );
+    let vault_a_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_a()),
+        false,
+        Ids::vault_a(),
+    );
+    let vault_b_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::vault_b()),
+        false,
+        Ids::vault_b(),
+    );
+    let token_lp_definition_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::token_lp_definition()),
+        false,
+        Ids::token_lp_definition(),
+    );
+    let lp_lock_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::lp_lock_holding()),
+        false,
+        Ids::lp_lock_holding(),
+    );
+    let user_a_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_a()), true, Ids::user_a());
+    let user_b_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_b()), true, Ids::user_b());
+    let user_lp_pre = AccountWithMetadata::new(Account::default(), false, user_lp_id);
+    let current_tick_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::current_tick_account()),
+        false,
+        Ids::current_tick_account(),
+    );
+    let clock_pre = AccountWithMetadata::new(
+        state.get_account_by_id(CLOCK_01_PROGRAM_ACCOUNT_ID),
+        false,
+        CLOCK_01_PROGRAM_ACCOUNT_ID,
+    );
+
+    let instruction = amm_core::Instruction::NewDefinition {
+        token_a_amount: Balances::vault_a_init(),
+        token_b_amount: Balances::vault_b_init(),
+        deadline: u64::MAX,
+    };
+
+    let error = execute_and_prove(
+        vec![
+            config_pre,
+            pool_pre,
+            vault_a_pre,
+            vault_b_pre,
+            token_lp_definition_pre,
+            lp_lock_holding_pre,
+            user_a_pre,
+            user_b_pre,
+            user_lp_pre,
+            current_tick_pre,
+            clock_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_foreign_init_identity(user_lp_npk, &user_lp_vpk, state.commitment_root()),
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect_err("a foreign-init LP holder cannot satisfy the guest's signer requirement");
+
+    assert!(
+        format!("{error:?}").contains("must be a signer"),
+        "expected the LP holding's signer requirement to reject this, got: {error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Privacy coverage for the AMM's namespace/admin surface
+//
+// `Initialize`, `UpdateConfig` and `WithdrawProtocolFees` all gate on a caller-controlled
+// signer account (the namespace `owner`, the config's admin `authority`) that is never
+// dereferenced for data — only its account id and `is_authorized` matter. That is exactly the
+// shape a private identity can fill, so these check that an AMM instance can be owned and
+// administered without a public account.
+// ---------------------------------------------------------------------------
+
+/// The private namespace owner / admin identities used below. Kept separate from
+/// [`PrivateKeys`] (which models token holdings) because these are bare signing identities
+/// with no token data at all.
+struct PrivateAdmins;
+
+impl PrivateAdmins {
+    /// The authorization key is the root credential under v0.2.5: the circuit takes an
+    /// `ask` and derives the `nsk` from it, so the fixture roots here.
+    fn owner_ask() -> AuthorizationSecretKey {
+        AuthorizationSecretKey([164; 32])
+    }
+
+    fn owner_nsk() -> NullifierSecretKey {
+        NullifierSecretKey::from(&Self::owner_ask())
+    }
+
+    fn owner_npk() -> NullifierPublicKey {
+        NullifierPublicKey::from(&Self::owner_nsk())
+    }
+
+    fn owner_vpk() -> ViewingPublicKey {
+        ViewingPublicKey::from_seed(&[177; 32], &[178; 32])
+    }
+
+    fn owner_id() -> AccountId {
+        AccountId::for_regular_private_account(&Self::owner_npk(), &Self::owner_vpk(), 0)
+    }
+}
+
+/// An [`Accounts::config`] variant whose admin `authority` is `authority` (and whose protocol fee
+/// is `protocol_fee_bps`), so the admin-gated instructions can be driven by a private identity.
+fn config_with_authority(authority: AccountId, protocol_fee_bps: u128) -> Account {
+    Account {
+        program_owner: Ids::amm_program(),
+        balance: 0_u128,
+        data: Data::from(&amm_core::AmmConfig {
+            token_program_id: Ids::token_program(),
+            twap_oracle_program_id: Ids::twap_oracle_program(),
+            authority,
+            swap_fee_bps: Balances::fee_tier(),
+            protocol_fee_bps,
+        }),
+        nonce: Nonce(0),
+    }
+}
+
+/// REGULAR: a private account claims an AMM namespace. `Initialize`'s `owner` is the account
+/// whose signature squat-proofs the namespace and whose id seeds the config PDA — so this is the
+/// case of an AMM instance whose owner is never revealed on chain. The config PDA itself stays
+/// public (it is derived with the public-PDA formula), which is what makes this expressible at
+/// all.
+#[test]
+fn amm_initialize_private_namespace_owner() {
+    let mut state = V03State::new();
+    deploy_programs(&mut state);
+
+    let owner_id = PrivateAdmins::owner_id();
+    let config_id = amm_core::compute_config_pda(Ids::amm_program(), owner_id, TEST_NONCE);
+
+    let owner_pre = AccountWithMetadata::new(Account::default(), true, owner_id);
+    let config_pre = AccountWithMetadata::new(Account::default(), false, config_id);
+
+    let instruction = amm_core::Instruction::Initialize {
+        nonce: TEST_NONCE,
+        token_program_id: Ids::token_program(),
+        twap_oracle_program_id: Ids::twap_oracle_program(),
+        authority: Ids::admin(),
+        swap_fee_bps: Balances::fee_tier(),
+        protocol_fee_bps: 0,
+    };
+
+    let (output, proof) = execute_and_prove(
+        vec![owner_pre, config_pre],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            private_authorized_init_identity(
+                PrivateAdmins::owner_ask(),
+                &PrivateAdmins::owner_vpk(),
+                state.commitment_root(),
+            ),
+            InputAccountIdentity::Public,
+        ],
+        &amm_program_instance().into(),
+    )
+    .expect("Initialize signed by a private namespace owner must succeed");
+
+    // No public account signs: the only authorizing party is the private owner.
+    let message = Message::from_circuit_output(vec![], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    let config = amm_core::AmmConfig::try_from(&state.get_account_by_id(config_id).data)
+        .expect("config account must hold a valid AmmConfig");
+    assert_eq!(config.token_program_id, Ids::token_program());
+    assert_eq!(config.twap_oracle_program_id, Ids::twap_oracle_program());
+    assert_eq!(config.authority, Ids::admin());
+    assert_eq!(config.swap_fee_bps, Balances::fee_tier());
+
+    // The owner is echoed, not claimed: v0.2.4 wrote an AMM-owned namespace marker here, but
+    // v0.2.5 acquires ownership only on a data write and an unowned account may carry no data,
+    // so the marker is gone and the owner stays unowned. It still lives on as a private
+    // commitment — a private input is re-committed even when unchanged — so the owner never
+    // appears in public state, which is what this test is really about.
+    let owner_expected = Account {
+        program_owner: AccountId::default(),
+        nonce: Nonce::private_account_nonce_init(&owner_id),
+        ..Account::default()
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&owner_id, &owner_expected))
+        .is_some());
+    assert_eq!(state.get_account_by_id(owner_id), Account::default());
+}
+
+/// GROUP: the config's admin `authority` is a group-owned account, so rotating the AMM's admin
+/// requires a member holding the Group Master Secret (obtained through the real seal/unseal
+/// handshake) rather than any single key.
+#[test]
+fn amm_update_config_group_owned_admin_authority() {
+    let mut state = V03State::new();
+    deploy_programs(&mut state);
+
+    let alice = GroupOwner::new([51_u8; 32]);
+    let bob_ask = alice.admit_member();
+    state.force_insert_account(Ids::config(), config_with_authority(alice.id, 0));
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let authority_pre = AccountWithMetadata::new(Account::default(), true, alice.id);
+
+    let new_authority = Ids::admin();
+    let instruction = amm_core::Instruction::UpdateConfig { new_authority };
+
+    let (output, proof) = execute_and_prove(
+        vec![config_pre, authority_pre],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            private_authorized_init_identity(bob_ask, &alice.vpk, state.commitment_root()),
+        ],
+        &amm_program_instance().into(),
+    )
+    .expect("UpdateConfig signed by a group-owned admin must succeed");
+
+    let message = Message::from_circuit_output(vec![], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    // The handoff went through, and the group admin left no public trace.
+    assert_eq!(config_data(&state).authority, new_authority);
+    assert_eq!(state.get_account_by_id(alice.id), Account::default());
+}
+
+/// REGULAR, CHAIN: accrued protocol fees are withdrawn into an already-shielded private holding,
+/// through the chained `Token::Transfer` under the protocol-fee PDA's seed. The destination must
+/// already exist (the same precondition the swap path enforces), which an existing private
+/// holding satisfies.
+#[test]
+fn amm_withdraw_protocol_fees_to_private_destination() {
+    let mut state = state_for_amm_tests();
+    state.force_insert_account(Ids::config(), Accounts::config_with_protocol_fee(5_000));
+
+    // Accrue a protocol fee (6 Token A) via a public swap.
+    execute_swap_a_to_b(&mut state, 4_000, 200);
+    let accrued = fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a()));
+    assert_eq!(accrued, 6);
+
+    // An existing, already-shielded Token A holding is the withdrawal destination.
+    let dest_ask = PrivateKeys::user_a_ask();
+    let dest_nsk = NullifierSecretKey::from(&dest_ask);
+    let dest_vpk = PrivateKeys::user_a_vpk();
+    let dest_id = PrivateKeys::user_a_id();
+    let dest_account = Account {
+        nonce: Nonce::private_account_nonce_init(&dest_id),
+        ..Accounts::user_a_holding()
+    };
+    state = state.with_private_accounts([(
+        Commitment::new(&dest_id, &dest_account),
+        Nullifier::for_account_initialization(&dest_id),
+    )]);
+    let membership_proof = state
+        .get_proof_for_commitment(&Commitment::new(&dest_id, &dest_account))
+        .expect("the private destination's commitment must be in the set");
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let protocol_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::protocol_fee_holding_a()),
+        false,
+        Ids::protocol_fee_holding_a(),
+    );
+    let destination_pre = AccountWithMetadata::new(dest_account, true, dest_id);
+    let admin_account = state.get_account_by_id(Ids::admin());
+    let admin_nonce = admin_account.nonce;
+    let admin_pre = AccountWithMetadata::new(admin_account, true, Ids::admin());
+
+    let instruction = amm_core::Instruction::WithdrawProtocolFees { amount: accrued };
+
+    let (output, proof) = execute_and_prove(
+        vec![config_pre, protocol_holding_pre, destination_pre, admin_pre],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_update_identity(dest_ask, &dest_vpk, membership_proof),
+            InputAccountIdentity::Public,
+        ],
+        &amm_with_deps(),
+    )
+    .expect("WithdrawProtocolFees into an existing private destination must succeed");
+
+    let message = Message::from_circuit_output(vec![admin_nonce], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[&Keys::admin()]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    // The public protocol-fee holding is drained; the credit is only visible as a commitment.
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a())),
+        0
+    );
+    let funded = Account {
+        data: Data::from(&TokenHolding::Fungible {
+            definition_id: Ids::token_a_definition(),
+            balance: Balances::user_a_init() + accrued,
+        }),
+        nonce: Nonce::private_account_nonce_init(&dest_id)
+            .private_account_nonce_increment(&dest_nsk),
+        ..Accounts::user_a_holding()
+    };
+    assert!(state
+        .get_proof_for_commitment(&Commitment::new(&dest_id, &funded))
+        .is_some());
+}
+
+/// GROUP, CHAIN: the admin gate on `WithdrawProtocolFees` is satisfied by a group-owned
+/// authority — protocol revenue is controlled jointly, with no single admin key and no public
+/// admin account.
+#[test]
+fn amm_withdraw_protocol_fees_group_owned_admin_authority() {
+    let mut state = state_for_amm_tests();
+    let alice = GroupOwner::new([52_u8; 32]);
+    let bob_ask = alice.admit_member();
+    state.force_insert_account(Ids::config(), config_with_authority(alice.id, 5_000));
+
+    execute_swap_a_to_b(&mut state, 4_000, 200);
+    let accrued = fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a()));
+    assert_eq!(accrued, 6);
+
+    let user_a_before = fungible_balance(&state.get_account_by_id(Ids::user_a()));
+
+    let config_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::config()), false, Ids::config());
+    let protocol_holding_pre = AccountWithMetadata::new(
+        state.get_account_by_id(Ids::protocol_fee_holding_a()),
+        false,
+        Ids::protocol_fee_holding_a(),
+    );
+    let destination_pre =
+        AccountWithMetadata::new(state.get_account_by_id(Ids::user_a()), false, Ids::user_a());
+    let authority_pre = AccountWithMetadata::new(Account::default(), true, alice.id);
+
+    let instruction = amm_core::Instruction::WithdrawProtocolFees { amount: accrued };
+
+    let (output, proof) = execute_and_prove(
+        vec![
+            config_pre,
+            protocol_holding_pre,
+            destination_pre,
+            authority_pre,
+        ],
+        Program::serialize_instruction(instruction).unwrap(),
+        vec![
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            InputAccountIdentity::Public,
+            private_authorized_init_identity(bob_ask, &alice.vpk, state.commitment_root()),
+        ],
+        &amm_with_deps(),
+    )
+    .expect("WithdrawProtocolFees signed by a group-owned admin must succeed");
+
+    let message = Message::from_circuit_output(vec![], output);
+    let witness_set = WitnessSet::for_message(&message, proof, &[]);
+    state
+        .transition_from_privacy_preserving_transaction(
+            &PrivacyPreservingTransaction::new(message, witness_set),
+            0,
+            0,
+        )
+        .unwrap();
+
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::protocol_fee_holding_a())),
+        0
+    );
+    assert_eq!(
+        fungible_balance(&state.get_account_by_id(Ids::user_a())),
+        user_a_before + accrued
+    );
+    assert_eq!(state.get_account_by_id(alice.id), Account::default());
 }

@@ -22,6 +22,9 @@ Item {
     readonly property var definitions: store ? store.allDefinitions : []
     readonly property var filteredDefinitions: root.filterDefinitions()
     readonly property var selectedDefinition: store && selectedId.length > 0 ? store.findDefinition(selectedId) : null
+    readonly property bool walletReady: root.backend !== null
+        && root.backend.isWalletOpen
+        && root.backend.initialSync !== true
     readonly property bool hasSelection: selectedDefinition !== null
     readonly property bool selectedIsFungible: hasSelection && selectedDefinition.type === "fungible"
     readonly property bool selectedIsNft: hasSelection && selectedDefinition.type === "nonFungible"
@@ -49,9 +52,13 @@ Item {
             return;
         }
 
+        var selectedIdentity = store.canonicalIdentifier(selectedId);
         for (var index = 0; index < matches.length; ++index) {
-            if (matches[index].id === selectedId)
+            if (matches[index].id === selectedId
+                    || (selectedIdentity && store.definitionIdentity(matches[index]) === selectedIdentity)) {
+                selectedId = matches[index].id;
                 return;
+            }
         }
 
         if (selectedId.length === 0 && typeFilter === "all" && query.length === 0) {
@@ -123,24 +130,37 @@ Item {
             root.ensureSelection();
             return;
         }
+        if (!root.walletReady) {
+            root.loading = false;
+            return;
+        }
 
         var requestSerial = ++root.refreshSerial;
         root.loading = true;
         root.loadError = "";
-        root.runtime.watch(root.backend.walletDefinitions(), function(definitions) {
+        root.runtime.watch(root.backend.walletDefinitions(), function(result) {
             if (requestSerial !== root.refreshSerial)
                 return;
+            if (!result || result.status !== "ok") {
+                root.failLiveDefinitions(result && result.error ? result.error : "unknown_error");
+                return;
+            }
             root.loading = false;
-            root.store.setLiveDefinitions(definitions || []);
+            root.store.setLiveDefinitions(result.definitions || []);
             root.ensureSelection();
         }, function(error) {
             if (requestSerial !== root.refreshSerial)
                 return;
-            root.loading = false;
-            root.loadError = qsTr("Token accounts could not be read: %1").arg(error);
-            root.store.clearLiveDefinitions();
-            root.ensureSelection();
+            root.failLiveDefinitions(error);
         });
+    }
+
+    // A failed read leaves the live view unloaded: it must not read as a wallet with no tokens.
+    function failLiveDefinitions(error) {
+        root.loading = false;
+        root.loadError = qsTr("Token accounts could not be read: %1").arg(error);
+        root.store.clearLiveDefinitions();
+        root.ensureSelection();
     }
 
     onVisibleChanged: {
@@ -159,7 +179,20 @@ Item {
     Connections {
         target: root.backend
         ignoreUnknownSignals: true
-        function onIsWalletOpenChanged() { root.refreshLiveDefinitions() }
+        function onIsWalletOpenChanged() {
+            if (root.backend && !root.backend.isWalletOpen)
+                root.refreshLiveDefinitions()
+        }
+        // Background polls keep syncStatus at "ready"; new blocks show up as a
+        // lastSyncedBlock change. callLater merges the two when both change.
+        function onSyncStatusChanged() {
+            if (root.walletReady && root.backend.syncStatus === "ready")
+                Qt.callLater(root.refreshLiveDefinitions)
+        }
+        function onLastSyncedBlockChanged() {
+            if (root.walletReady)
+                Qt.callLater(root.refreshLiveDefinitions)
+        }
     }
 
     Rectangle {
@@ -254,7 +287,7 @@ Item {
                             color: root.loadError.length > 0 ? "#F08A76" : "#8E8780"
                             font.pixelSize: 12
                             elide: Text.ElideRight
-                            text: root.loadError.length > 0 ? root.loadError : root.loading ? qsTr("Reading wallet token accounts…") : root.backend && root.backend.isWalletOpen ? qsTr("Live wallet view") : qsTr("Connect wallet to inspect live assets")
+                            text: root.loadError.length > 0 ? root.loadError : root.loading ? qsTr("Reading wallet token accounts…") : root.backend && root.backend.isWalletOpen && !root.walletReady ? qsTr("Waiting for wallet synchronization…") : root.walletReady ? qsTr("Live wallet view") : qsTr("Connect wallet to inspect live assets")
                         }
 
                         Button {
@@ -264,7 +297,7 @@ Item {
 
                             Layout.preferredWidth: 86
                             Layout.preferredHeight: 32
-                            enabled: root.backend !== null && root.backend.isWalletOpen && !root.loading
+                            enabled: root.walletReady && !root.loading
                             text: root.loading ? qsTr("Reading…") : qsTr("Refresh")
                             Accessible.name: qsTr("Refresh live token definitions")
                             onClicked: root.refreshLiveDefinitions()

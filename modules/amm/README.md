@@ -13,30 +13,58 @@ for the module framework.
 The impl class `AmmModuleImpl` (`src/amm_module_impl.{h,cpp}`) is a **transport
 adapter**: the AMM domain math lives in the Rust `amm_ffi` crate (a
 transport-independent JSON FFI), and this module sequences those pure ops with
-chain I/O delegated to the `logos_execution_zone` wallet module. Its public
+chain I/O delegated to the `lez_core` wallet module. Its public
 methods (the module API is generated from the header) are:
 
+**Reads**
 - `resolvePoolAccount(defAHex, defBHex)` — derives the pool PDA and reads/decodes
-  the pool account (reserves in canonical `a`/`b` order, fee tier). On success
+  the pool account (reserves in canonical `a`/`b` order). On success
   `{ status: "ok", error: "", poolId, defAHex, defBHex, vaultAId, vaultBId,
-  lpDefinitionId, reserveA, reserveB, liquiditySupply, feeBps }`; an absent /
+  lpDefinitionId, reserveA, reserveB, liquiditySupply, feeBps }` — `feeBps` is the
+  instance-wide swap fee read from the config, not a pool field; an absent /
   uninitialized pool or one with no liquidity is `{ status: "error", error:
   "no_pool", poolId }` (other codes: `no_program_bin`, `amm_not_initialized`,
-  `bad_config`).
-- `swapExactInput(defAHex, defBHex, userInputHoldingHex, userOutputHoldingHex, amountIn, minOut, deadline)`
-  — submits an on-chain `SwapExactInput` transaction (defA = token in,
-  defB = token out); returns the tx hash (or empty on failure). See
-  **Amount / id conventions** below.
+  `bad_config`, `pool_read_failed`, `pool_address_occupied`). A failed read or an
+  occupied foreign-owned pool address is not treated as a creatable pool. Every
+  method that reads a pool reports these two conditions with the same codes;
+  the swap submits, which return an empty string on failure, stop before planning.
+- `configAccount()` — decodes the AMM instance's config (authority, the
+  token/oracle program ids it was initialized with, `swapFeeBps` — the
+  instance-wide swap fee — and `protocolFeeBps` — the fraction of that swap fee
+  diverted to the protocol, `0` = none).
+- `feeTiers()` — **legacy.** Historical fee tiers `[1, 5, 30, 100]`; fees are now
+  instance-wide (set at `initialize`, any value below 100%), so this is unused.
+- `tokenHoldings(walletOpen)` — the connected wallet's fungible token holdings.
 - `resolveTokens(request, walletOpen)` — resolves an app-provided set of token
-  ids into selector rows (definition + wallet holding per id). The lean,
-  stateless successor to the removed `newPositionContext` path: the app owns the
+  ids into selector rows (definition + wallet holding per id). The app owns the
   id set, so there is no network envelope or process-cached wallet state here.
-- `feeTiers()` — the AMM's supported fee tiers as raw basis points.
-- `createPoolQuote(request)` / `createPool(request)` and
-  `addLiquidityQuote(request)` / `addLiquidity(request)` — the add-liquidity
-  preview (read-only) and submit paths. The submit forwards the app-supplied
-  fresh LP holding id; the app backend, which owns the wallet keyset, creates
-  that account.
+
+**Quotes** (read-only pricing; no submit)
+- `swapExactInQuote` / `swapExactOutQuote` — price a swap.
+- `createPoolQuote` / `addLiquidityQuote` / `removeLiquidityQuote` — price a
+  liquidity op.
+
+**Submits** (on-chain transactions; return `{ status, error, transactionId }`,
+except the two swaps which return a bare tx hash)
+- `swapExactInput` / `swapExactOutput` (defA = token in, defB = token out).
+- `createPool` / `addLiquidity` / `removeLiquidity` — the create/add paths take a
+  fresh `lpHoldingId` the app supplies (the module never creates wallet accounts).
+- `syncReserves` — permissionless keeper op refreshing stored reserves + TWAP tick.
+- `createPriceObservations` / `createOraclePriceAccount` — seed a pool's TWAP feed.
+- `transferOwnership` — admin-only `UpdateConfig` handing over the authority.
+- `withdrawProtocolFees` — admin-only; drains one token's accrued protocol fees
+  (the per-`(config, token)` PDA) to a destination holding of that token. Takes
+  `{ tokenDefinitionId, destinationId, amount }`.
+
+Every submit names its **fee payer** (LEZ charges public transactions): a funded
+public account in the connected wallet, passed as `feePayerId` in the request
+map, or as the trailing argument of the two swaps. It may be one of the signers
+or a separate account that co-signs the fee; it is never inferred, because the
+signers can all be unfunded. A missing payer, or one that takes part without
+signing, fails with `invalid_fee_payer` (an empty hash for the swaps).
+
+See **Amount / id conventions** below, and the
+[full `logoscore` runbook](../../docs/module/amm.md) for a worked call per method.
 
 ## How it fits together
 
@@ -46,9 +74,9 @@ CLI  ──logoscore call────────┤        │   PDA derivation
                              ▼        │   quote/plan math, instruction encoding
                         amm_module ───┤   — transport-independent (external_libraries)
                              │        │
-                             │        └── logos_execution_zone (dependency):
+                             │        └── lez_core (dependency):
                              ▼            chain reads + tx submit + base58,
-                                          via modules().logos_execution_zone.*
+                                          via modules().lez_core.*
 ```
 
 The `amm_ffi` crate is deliberately I/O-free — each op takes the account data
@@ -66,7 +94,7 @@ The impl is deliberately **Qt-free** (`std::string` / `LogosMap` / `LogosList` /
 ## Amount / id conventions
 
 **Account ids accept base58 or hex.** The `*Hex` args and request-map ids are
-normalized at each method's boundary (via `logos_execution_zone.account_id_from_base58`
+normalized at each method's boundary (via `lez_core.account_id_from_base58`
 for base58 inputs), so the wallet/runbook's base58 ids can be passed directly.
 
 **Amounts (`amountIn`/`minOut`, u128) and `deadline` (u64 unix-ms)** are declared
@@ -96,12 +124,17 @@ nix build .#amm-module
 
 ## Runtime configuration
 
-Both are absolute-path env vars set on the **process that hosts the module**
-(the `logoscore` daemon, or Basecamp) — not on the `call`:
+These env vars are set on the **process that hosts the module** (the
+`logoscore` daemon, or Basecamp) — not on the `call`. An app that selects a
+registry network passes the same ids through `setAmmProgramId` / `setConfigId`
+instead:
 
-- `AMM_PROGRAM_BIN` — the deployed `amm.bin`. Required; its ELF determines the
-  program id and every derived PDA. Without it, `resolvePoolAccount` returns
-  `{ status: "error", error: "no_program_bin" }`.
+- `AMM_PROGRAM_ID` — the deployed AMM program's address (base58 or hex): the
+  account its `program_loader` header was deployed to. Required without a
+  registry selection; it determines every derived PDA. Since LEZ v0.2.5 it can't
+  be derived from `amm.bin`, so `AMM_PROGRAM_BIN` is no longer used. Without it,
+  `resolvePoolAccount` returns `{ status: "error", error: "no_program_bin" }`.
+- `AMM_CONFIG_ID` — the AMM instance's config account.
 
 (The token list config `TOKENS_CONFIG` is an **app** concern now — the module no
 longer reads it; see `apps/amm/README.md`.)
@@ -130,19 +163,19 @@ Have all of the following in place before staging the modules dir:
    nix build .#amm-module        # from the repo root; output under result/lib/
    ```
 
-4. **The wallet module it depends on, built** — `logos_execution_zone` is a
+4. **The wallet module it depends on, built** — `lez_core` is a
    *separate repo*, not part of this tree. Build the **same rev** this module
-   pins as its `logos_execution_zone` flake input (mismatched revs = ABI/ImageID
-   drift), producing `logos_execution_zone_plugin.dylib` + `libwallet_ffi.dylib`:
+   pins as its `lez_core` flake input (mismatched revs = ABI/ImageID
+   drift), producing `lez_core_plugin.dylib` + `libwallet_ffi.dylib`:
 
    ```bash
-   nix build 'github:gravityblast/logos-execution-zone-module?ref=fix/generic-tx-instruction-bstr'
+   nix build 'github:logos-blockchain/logos-execution-zone-module?rev=825d2a41262b9882aa0f9ca837cb03635f7980c2'
    # output under result/lib/ — copy it aside before building amm-module (both use ./result)
    ```
 
-5. **The deployed `amm.bin`** for `AMM_PROGRAM_BIN` — the exact binary running on
-   your target sequencer (its ELF fixes the program id and every PDA). See
-   `apps/amm/README.md` and the testnet runbook.
+5. **The deployed AMM program id** for `AMM_PROGRAM_ID` (and its config id for
+   `AMM_CONFIG_ID`) — the header account the AMM was deployed to on your target
+   sequencer. See `apps/amm/README.md` and the testnet setup script.
 
 6. **A wallet** at `~/.lee/wallet` (`wallet_config.json` with `sequencer_addr`
    pointing at your sequencer, plus `storage.json` with your accounts), and a
@@ -167,8 +200,8 @@ modules/
     libamm_ffi.dylib
     variant                     # one line: darwin-arm64-dev
     manifest.json
-  logos_execution_zone/
-    logos_execution_zone_plugin.dylib
+  lez_core/
+    lez_core_plugin.dylib
     libwallet_ffi.dylib
     variant
     manifest.json
@@ -179,7 +212,7 @@ modules/
 ```json
 {
   "name": "amm_module", "type": "core", "version": "0.1.0",
-  "manifestVersion": "0.2.0", "dependencies": ["logos_execution_zone"],
+  "manifestVersion": "0.2.0", "dependencies": ["lez_core"],
   "main": { "darwin-arm64-dev": "amm_module_plugin.dylib" }
 }
 ```
@@ -188,20 +221,22 @@ Start the daemon **with the env vars set on it**, then load the dependency
 first, then the module:
 
 ```bash
-AMM_PROGRAM_BIN=/abs/path/to/amm.bin \
+AMM_PROGRAM_ID=<deployed-amm-program-id> \
+AMM_CONFIG_ID=<amm-config-id> \
 logoscore -D -m ./modules --persistence-path ./data
 
-logoscore load-module logos_execution_zone     # dependency first
+logoscore load-module lez_core     # dependency first
 logoscore load-module amm_module
 ```
 
 Every other op reads on-chain through the wallet module's `get_account_public`,
 which fails on a null wallet handle (surfacing as an absent pool), so open the
-wallet first — `resolvePool` then works:
+wallet first — `resolvePoolAccount` then works:
 
 ```bash
-logoscore call logos_execution_zone open ~/.lee/wallet/wallet_config.json ~/.lee/wallet/storage.json
-logoscore call amm_module resolvePool <defA_hex> <defB_hex>
+logoscore call lez_core open ~/.lee/wallet/wallet_config.json \
+  ~/.lee/wallet/storage.json ~/.lee/wallet/statistics.json
+logoscore call amm_module resolvePoolAccount <defA_hex> <defB_hex>
 ```
 
 `swapExactInput` reuses that open wallet but additionally needs it **synced**
@@ -211,7 +246,7 @@ conventions above — small amount bare, deadline (and any big amount) quoted:
 ```bash
 logoscore call amm_module swapExactInput \
   <defA_hex> <defB_hex> <inputHolding_hex> <outputHolding_hex> \
-  1000 1 '"32503680000000"'
+  1000 1 '"32503680000000"' <feePayer_hex>
 # big amount: replace 1000 with '"1000000000000000000"'
 ```
 
@@ -230,8 +265,8 @@ wallet's `storage.json` may keep a stale `last_synced_block` ahead of the new
 chain — transactions then reference dead state and the sequencer rejects them
 (reserves don't move). Reset the cursor (`last_synced_block: 0`, keep
 `key_chain`/`labels`) and re-`open` + `sync_to_block <height>` to re-sync from
-genesis. `resolvePool` is a **live** sequencer read, so the stale cursor doesn't
-affect it — but it still needs the wallet **open**: the read goes through the
+genesis. `resolvePoolAccount` is a **live** sequencer read, so the stale cursor
+doesn't affect it — but it still needs the wallet **open**: the read goes through the
 wallet's sequencer connection (not its private keys), which only exists once the
 wallet is opened.
 
@@ -240,7 +275,7 @@ wallet is opened.
 `amm_module` is a **core** module (installed into `modules/`, alongside the
 wallet module), not a UI plugin. Build its `.lgx` from the root flake and
 install with `lgpm --modules-dir …` (see `apps/amm/README.md` for the full
-three-package flow: `logos_execution_zone` + `amm_module` + the `amm_ui` UI
+three-package flow: `lez_core` + `amm_module` + the `amm_ui` UI
 plugin).
 
 ## QtRO / byte-string note
@@ -249,14 +284,12 @@ plugin).
 (`std::vector<uint8_t>`). This module sends the plan's u32 words as their
 little-endian bytes and references the program by its id hex (not the raw ELF).
 It requires the wallet module built with the byte-string `instruction` param —
-the fork pinned as the `logos_execution_zone` input. See
+the fork pinned as the `lez_core` input. See
 `docs/amm-swap-qtro-serialization-bug.md`.
 
-## Known follow-ups
+## Full API runbook
 
-- **`swapExactOutput` is not exposed yet.** The on-chain program supports it
-  (`amm_core::Instruction::SwapExactOutput`, identical account layout to
-  `SwapExactInput`), but the client path was only ever built for exact-input:
-  `amm_ffi` has no exact-output op and neither the UI nor this module has a
-  `swapExactOutput` method. Adding it is a near-copy of the exact-input path — an
-  `amm_swap_exact_output_*` op in the crate plus a `swapExactOutput` method here.
+The method list above is a curated subset. For a complete, worked `logoscore`
+walkthrough of **every** `amm_module` API — reads, swaps, add/remove liquidity,
+the keeper `syncReserves`, oracle setup, and admin — see
+[`docs/module/amm.md`](../../docs/module/amm.md).

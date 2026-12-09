@@ -6,7 +6,7 @@
       "name": "initialize_program",
       "accounts": [
         {
-          "name": "admin",
+          "name": "deployment_authority",
           "writable": false,
           "signer": true,
           "init": false
@@ -96,9 +96,160 @@
         {
           "name": "stablecoin_name",
           "type": "string"
+        },
+        {
+          "name": "initial_admin_account_id",
+          "type": "account_id"
+        },
+        {
+          "name": "minimum_debt_amount",
+          "type": "u128"
+        },
+        {
+          "name": "debt_ceiling",
+          "type": "u128"
+        },
+        {
+          "name": "market_price_oracle_program_id",
+          "type": "account_id"
         }
       ],
       "variant_index": 0
+    },
+    {
+      "name": "accrue_stability_fee",
+      "accounts": [
+        {
+          "name": "caller",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stability_fee_accumulator",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_definition",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_master_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [],
+      "variant_index": 1
+    },
+    {
+      "name": "update_redemption_rate",
+      "accounts": [
+        {
+          "name": "caller",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "redemption_price_state",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "market_price_oracle",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [],
+      "variant_index": 2
+    },
+    {
+      "name": "refresh_globals",
+      "accounts": [
+        {
+          "name": "caller",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stability_fee_accumulator",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_definition",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_master_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "redemption_price_state",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "market_price_oracle",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [],
+      "variant_index": 3
     },
     {
       "name": "open_position",
@@ -122,13 +273,25 @@
           "init": true
         },
         {
-          "name": "user_holding",
+          "name": "user_collateral_holding",
           "writable": true,
           "signer": true,
           "init": false
         },
         {
-          "name": "token_definition",
+          "name": "collateral_definition",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
           "writable": false,
           "signer": false,
           "init": false
@@ -140,11 +303,394 @@
           "type": "u64"
         },
         {
-          "name": "collateral_amount",
+          "name": "initial_collateral_amount",
           "type": "u128"
         }
       ],
-      "variant_index": 1
+      "variant_index": 4
+    },
+    {
+      "name": "deposit_collateral",
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "position",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "user_collateral_holding",
+          "writable": true,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ],
+      "variant_index": 5
+    },
+    {
+      "name": "generate_debt",
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "position",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_definition",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "user_stablecoin_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_master_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stability_fee_accumulator",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "redemption_price_state",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ],
+      "variant_index": 6
+    },
+    {
+      "name": "close_position",
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "position",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "vault",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [],
+      "variant_index": 7
+    },
+    {
+      "name": "set_minimum_collateralization_ratio",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "new_ratio",
+          "type": "u128"
+        }
+      ],
+      "variant_index": 8
+    },
+    {
+      "name": "set_controller_gains",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "new_proportional_gain",
+          "type": "i128"
+        },
+        {
+          "name": "new_integral_gain",
+          "type": "i128"
+        }
+      ],
+      "variant_index": 9
+    },
+    {
+      "name": "set_market_price_oracle",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "new_oracle",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "new_oracle_program_id",
+          "type": "account_id"
+        }
+      ],
+      "variant_index": 10
+    },
+    {
+      "name": "set_timing_parameters",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "new_minimum_milliseconds_between_rate_updates",
+          "type": "u64"
+        },
+        {
+          "name": "new_maximum_oracle_price_age_milliseconds",
+          "type": "u64"
+        }
+      ],
+      "variant_index": 11
+    },
+    {
+      "name": "set_admin",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "new_admin_account_id",
+          "type": "account_id"
+        }
+      ],
+      "variant_index": 12
+    },
+    {
+      "name": "set_freeze_authority",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "new_freeze_authority_account_id",
+          "type": "account_id"
+        }
+      ],
+      "variant_index": 13
+    },
+    {
+      "name": "set_stability_fee_per_millisecond",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stability_fee_accumulator",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_definition",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stablecoin_master_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "new_rate",
+          "type": "u128"
+        }
+      ],
+      "variant_index": 14
+    },
+    {
+      "name": "freeze",
+      "accounts": [
+        {
+          "name": "freeze_authority",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [],
+      "variant_index": 15
+    },
+    {
+      "name": "unfreeze",
+      "accounts": [
+        {
+          "name": "freeze_authority",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [],
+      "variant_index": 16
     },
     {
       "name": "withdraw_collateral",
@@ -168,8 +714,32 @@
           "init": false
         },
         {
-          "name": "destination",
+          "name": "user_collateral_holding",
           "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stability_fee_accumulator",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "redemption_price_state",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
           "signer": false,
           "init": false
         }
@@ -180,7 +750,7 @@
           "type": "u128"
         }
       ],
-      "variant_index": 2
+      "variant_index": 17
     },
     {
       "name": "repay_debt",
@@ -208,6 +778,30 @@
           "writable": true,
           "signer": true,
           "init": false
+        },
+        {
+          "name": "stablecoin_master_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "stability_fee_accumulator",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
+          "signer": false,
+          "init": false
         }
       ],
       "args": [
@@ -216,7 +810,66 @@
           "type": "u128"
         }
       ],
-      "variant_index": 3
+      "variant_index": 18
+    },
+    {
+      "name": "reset_redemption_rate_controller",
+      "accounts": [
+        {
+          "name": "authority",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "redemption_price_state",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "clock",
+          "writable": false,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [],
+      "variant_index": 19
+    },
+    {
+      "name": "set_debt_limits",
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": false,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "protocol_parameters",
+          "writable": true,
+          "signer": false,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "minimum_debt_amount",
+          "type": "u128"
+        },
+        {
+          "name": "debt_ceiling",
+          "type": "u128"
+        }
+      ],
+      "variant_index": 20
     }
   ],
   "accounts": [
@@ -225,6 +878,10 @@
       "type": {
         "kind": "struct",
         "fields": [
+          {
+            "name": "schema_version",
+            "type": "u8"
+          },
           {
             "name": "admin_account_id",
             "type": "account_id"
@@ -270,8 +927,20 @@
             "type": "u64"
           },
           {
+            "name": "market_price_oracle_program_id",
+            "type": "account_id"
+          },
+          {
             "name": "is_frozen",
             "type": "bool"
+          },
+          {
+            "name": "minimum_debt_amount",
+            "type": "u128"
+          },
+          {
+            "name": "debt_ceiling",
+            "type": "u128"
           }
         ]
       }
@@ -306,12 +975,20 @@
         "kind": "struct",
         "fields": [
           {
+            "name": "schema_version",
+            "type": "u8"
+          },
+          {
             "name": "accumulated_rate_at_last_accrual",
             "type": "u128"
           },
           {
             "name": "last_accrued_at",
             "type": "u64"
+          },
+          {
+            "name": "total_normalized_debt",
+            "type": "u128"
           }
         ]
       }

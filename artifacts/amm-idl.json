@@ -6,6 +6,12 @@
       "name": "initialize",
       "accounts": [
         {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "init": false
+        },
+        {
           "name": "config",
           "writable": true,
           "signer": false,
@@ -14,16 +20,33 @@
       ],
       "args": [
         {
+          "name": "nonce",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
           "name": "token_program_id",
-          "type": "program_id"
+          "type": "account_id"
         },
         {
           "name": "twap_oracle_program_id",
-          "type": "program_id"
+          "type": "account_id"
         },
         {
           "name": "authority",
           "type": "account_id"
+        },
+        {
+          "name": "swap_fee_bps",
+          "type": "u128"
+        },
+        {
+          "name": "protocol_fee_bps",
+          "type": "u128"
         }
       ],
       "variant_index": 0
@@ -207,10 +230,6 @@
         },
         {
           "name": "token_b_amount",
-          "type": "u128"
-        },
-        {
-          "name": "fees",
           "type": "u128"
         },
         {
@@ -438,6 +457,12 @@
           "writable": false,
           "signer": false,
           "init": false
+        },
+        {
+          "name": "protocol_fee_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
         }
       ],
       "args": [
@@ -506,6 +531,12 @@
           "writable": false,
           "signer": false,
           "init": false
+        },
+        {
+          "name": "protocol_fee_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
         }
       ],
       "args": [
@@ -566,6 +597,42 @@
       ],
       "args": [],
       "variant_index": 9
+    },
+    {
+      "name": "withdraw_protocol_fees",
+      "accounts": [
+        {
+          "name": "config",
+          "writable": false,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "protocol_fee_holding",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "destination",
+          "writable": true,
+          "signer": false,
+          "init": false
+        },
+        {
+          "name": "authority",
+          "writable": false,
+          "signer": true,
+          "init": false
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u128"
+        }
+      ],
+      "variant_index": 10
     }
   ],
   "accounts": [
@@ -605,10 +672,6 @@
           {
             "name": "reserve_b",
             "type": "u128"
-          },
-          {
-            "name": "fees",
-            "type": "u128"
           }
         ]
       }
@@ -620,15 +683,23 @@
         "fields": [
           {
             "name": "token_program_id",
-            "type": "program_id"
+            "type": "account_id"
           },
           {
             "name": "twap_oracle_program_id",
-            "type": "program_id"
+            "type": "account_id"
           },
           {
             "name": "authority",
             "type": "account_id"
+          },
+          {
+            "name": "swap_fee_bps",
+            "type": "u128"
+          },
+          {
+            "name": "protocol_fee_bps",
+            "type": "u128"
           }
         ]
       }

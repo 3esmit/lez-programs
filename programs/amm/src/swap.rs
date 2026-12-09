@@ -1,13 +1,13 @@
-use amm_core::{
-    assert_supported_fee_tier, compute_config_pda, compute_pool_pda_seed,
-    read_vault_fungible_balances, spot_price_q64_64, swap_exact_in_amounts, swap_exact_out_amounts,
-    AmmConfig, MINIMUM_LIQUIDITY,
-};
 pub use amm_core::{compute_liquidity_token_pda_seed, compute_vault_pda_seed, PoolDefinition};
+use amm_core::{
+    compute_pool_pda, compute_pool_pda_seed, compute_protocol_fee_pda,
+    compute_protocol_fee_pda_seed, protocol_fee_amount, read_vault_fungible_balances,
+    spot_price_q64_64, swap_exact_in_amounts, swap_exact_out_amounts, AmmConfig, MINIMUM_LIQUIDITY,
+};
 use clock_core::CLOCK_01_PROGRAM_ACCOUNT_ID;
-use nssa_core::{
-    account::{AccountId, AccountWithMetadata, Data},
-    program::{AccountPostState, ChainedCall, ProgramId},
+use lee_core::{
+    account::{AccountId, AccountWithMetadata, BalanceDiff, Data},
+    program::{AccountStateDiff, ChainedCall},
 };
 use twap_oracle_core::compute_current_tick_account_pda;
 
@@ -19,7 +19,6 @@ fn validate_swap_setup(
 ) -> PoolDefinition {
     let pool_def_data = PoolDefinition::try_from(&pool.account.data)
         .expect("AMM Program expects a valid Pool Definition Account");
-    assert_supported_fee_tier(pool_def_data.fees);
 
     assert!(
         pool_def_data.liquidity_pool_supply >= MINIMUM_LIQUIDITY,
@@ -49,6 +48,29 @@ fn validate_swap_setup(
     pool_def_data
 }
 
+/// The pool must be derived under THIS config's namespace. config.account_id is the
+/// namespace root, so a pool belonging to another instance — even a valid AMM-owned pool
+/// with the same token pair — derives a different PDA and is rejected here. This stops a
+/// caller from pairing a config from one instance with a pool from another (matching the
+/// check new_definition makes when it creates the pool).
+fn assert_pool_in_config_namespace(
+    pool: &AccountWithMetadata,
+    config: &AccountWithMetadata,
+    pool_def_data: &PoolDefinition,
+    amm_program_id: AccountId,
+) {
+    assert_eq!(
+        pool.account_id,
+        compute_pool_pda(
+            amm_program_id,
+            config.account_id,
+            pool_def_data.definition_token_a_id,
+            pool_def_data.definition_token_b_id,
+        ),
+        "Swap: pool account is not derived under this config's namespace"
+    );
+}
+
 /// Assembles the swap post-states (including the echoed current-tick and clock accounts) and the
 /// chained call that refreshes the pool's TWAP current tick from the post-swap spot price.
 #[expect(
@@ -71,12 +93,15 @@ fn finalize_swap(
     user_holding_output: AccountWithMetadata,
     current_tick_account: AccountWithMetadata,
     clock: AccountWithMetadata,
+    // The input-token protocol-fee holding — echoed here (the chained protocol-fee transfer, when
+    // any, mutates it), in the guest's declared account slot (last).
+    protocol_fee_holding: AccountWithMetadata,
     deposit_a: u128,
     withdraw_a: u128,
     deposit_b: u128,
     withdraw_b: u128,
-    twap_oracle_program_id: ProgramId,
-) -> (Vec<AccountPostState>, ChainedCall) {
+    twap_oracle_program_id: AccountId,
+) -> (Vec<AccountStateDiff>, ChainedCall) {
     let pool_post_definition = PoolDefinition {
         reserve_a: pool_def_data
             .reserve_a
@@ -93,46 +118,42 @@ fn finalize_swap(
         ..pool_def_data
     };
 
-    let mut pool_post = pool.account.clone();
-    pool_post.data = Data::from(&pool_post_definition);
-
-    // Refresh the pool's TWAP current tick from the post-swap spot price. The pool is already owned
-    // by this program, so it is passed (in its post-swap state) as the authorized price source.
+    // Refresh the pool's TWAP current tick from the post-swap spot price. The oracle sees the
+    // pool in its post-swap state without this program constructing it: a chained call names
+    // accounts by id and the runtime resolves each against this transaction's diff, which
+    // carries the pool write below. The pool PDA seed is the oracle's authority over it.
     let new_price = spot_price_q64_64(
         pool_post_definition.reserve_a,
         pool_post_definition.reserve_b,
     );
-    let pool_price_source = AccountWithMetadata {
-        account: pool_post.clone(),
-        is_authorized: true,
-        account_id: pool.account_id,
-    };
     let update_tick_call = ChainedCall::new(
         twap_oracle_program_id,
         vec![
-            current_tick_account.clone(),
-            pool_price_source,
-            clock.clone(),
+            current_tick_account.account_id,
+            pool.account_id,
+            clock.account_id,
         ],
         &twap_oracle_core::Instruction::UpdateCurrentTick { price: new_price },
     )
     .with_pda_seeds(vec![compute_pool_pda_seed(
+        config.account_id,
         pool_def_data.definition_token_a_id,
         pool_def_data.definition_token_b_id,
     )]);
 
-    let post_states = vec![
-        AccountPostState::new(config.account),
-        AccountPostState::new(pool_post),
-        AccountPostState::new(vault_a.account),
-        AccountPostState::new(vault_b.account),
-        AccountPostState::new(user_holding_input.account),
-        AccountPostState::new(user_holding_output.account),
-        AccountPostState::new(current_tick_account.account),
-        AccountPostState::new(clock.account),
+    let state_diffs = vec![
+        AccountStateDiff::unchanged(config),
+        AccountStateDiff::new(pool, BalanceDiff::Add(0), Data::from(&pool_post_definition)),
+        AccountStateDiff::unchanged(vault_a),
+        AccountStateDiff::unchanged(vault_b),
+        AccountStateDiff::unchanged(user_holding_input),
+        AccountStateDiff::unchanged(user_holding_output),
+        AccountStateDiff::unchanged(current_tick_account),
+        AccountStateDiff::unchanged(clock),
+        AccountStateDiff::unchanged(protocol_fee_holding),
     ];
 
-    (post_states, update_tick_call)
+    (state_diffs, update_tick_call)
 }
 
 #[expect(
@@ -149,23 +170,27 @@ pub fn swap_exact_input(
     user_output_holding: AccountWithMetadata,
     current_tick_account: AccountWithMetadata,
     clock: AccountWithMetadata,
+    protocol_fee_holding: AccountWithMetadata,
     swap_amount_in: u128,
     min_amount_out: u128,
-    amm_program_id: ProgramId,
-) -> (Vec<AccountPostState>, Vec<ChainedCall>) {
+    amm_program_id: AccountId,
+) -> (Vec<AccountStateDiff>, Vec<ChainedCall>) {
     let pool_def_data = validate_swap_setup(&pool, &vault_a, &vault_b);
 
     // The program IDs are taken from the config account, not trusted from a caller-supplied
     // account. Validating the config PDA is also the Program's initialization gate.
     assert_eq!(
-        config.account_id,
-        compute_config_pda(amm_program_id),
-        "Swap exact input: AMM config Account ID does not match PDA"
+        config.account.program_owner, amm_program_id,
+        "Swap exact input: AMM config account must be owned by the AMM Program"
     );
     let config_data = AmmConfig::try_from(&config.account.data)
         .expect("Swap exact input: AMM Program must be initialized before use");
     let token_program_id = config_data.token_program_id;
     let twap_oracle_program_id = config_data.twap_oracle_program_id;
+    // config.account is consumed by finalize_swap below; capture the namespace root now for the
+    // protocol-fee PDA derivation.
+    let config_id = config.account_id;
+    assert_pool_in_config_namespace(&pool, &config, &pool_def_data, amm_program_id);
     assert_eq!(
         vault_a.account.program_owner, token_program_id,
         "Vault A must be owned by the configured Token Program"
@@ -196,6 +221,13 @@ pub fn swap_exact_input(
         user_holding_b.account.program_owner, token_program_id,
         "User Token B holding must be owned by the configured Token Program"
     );
+    // The protocol fee is taken in the input token, so its holding is the input token's
+    // instance-wide protocol PDA. Checked after confirming the input is part of the pool.
+    assert_eq!(
+        protocol_fee_holding.account_id,
+        compute_protocol_fee_pda(amm_program_id, config_id, token_in_id),
+        "Swap exact input: protocol-fee holding does not match the input token's protocol PDA"
+    );
     // The current tick is refreshed by a chained call to the oracle; validate its PDA and the
     // clock here so the swap is rejected early with an AMM-level error.
     assert_eq!(
@@ -217,10 +249,13 @@ pub fn swap_exact_input(
                 user_holding_b.clone(),
                 swap_amount_in,
                 min_amount_out,
-                pool_def_data.fees,
+                config_data.swap_fee_bps,
+                config_data.protocol_fee_bps,
+                protocol_fee_holding.clone(),
                 pool_def_data.reserve_a,
                 pool_def_data.reserve_b,
                 pool.account_id,
+                config_id,
             );
 
             (chained_calls, [deposit_a, 0], [0, withdraw_b])
@@ -232,10 +267,13 @@ pub fn swap_exact_input(
                 user_holding_a.clone(),
                 swap_amount_in,
                 min_amount_out,
-                pool_def_data.fees,
+                config_data.swap_fee_bps,
+                config_data.protocol_fee_bps,
+                protocol_fee_holding.clone(),
                 pool_def_data.reserve_b,
                 pool_def_data.reserve_a,
                 pool.account_id,
+                config_id,
             );
 
             (chained_calls, [0, withdraw_a], [deposit_b, 0])
@@ -262,6 +300,7 @@ pub fn swap_exact_input(
         user_holding_output,
         current_tick_account,
         clock,
+        protocol_fee_holding,
         deposit_a,
         withdraw_a,
         deposit_b,
@@ -287,15 +326,20 @@ fn swap_logic(
     swap_amount_in: u128,
     min_amount_out: u128,
     fee_bps: u128,
+    protocol_fee_bps: u128,
+    // The input-token protocol-fee holding, an AMM-owned PDA per `(config, token)`. Receives the
+    // protocol's cut; created lazily on first use (like a vault) via its own PDA seed.
+    protocol_fee_holding: AccountWithMetadata,
     reserve_deposit_vault_amount: u128,
     reserve_withdraw_vault_amount: u128,
     pool_id: AccountId,
+    config_id: AccountId,
 ) -> (Vec<ChainedCall>, u128, u128) {
     // Fee-adjust the input and price via constant product. Shared with the
     // off-chain swap quote (`amm_core::swap_exact_in_amounts`) so the preview and
     // the executed trade agree exactly. The recorded pool reserves are updated
-    // later with the full `swap_amount_in`, so LP fees accrue inside `reserve_*`
-    // via invariant growth rather than as a vault-balance surplus over `reserve_*`.
+    // later with the input NET of the protocol fee, so the LP share of the fee accrues inside
+    // `reserve_*` via invariant growth while the protocol's cut leaves the vault.
     let (effective_amount_in, withdraw_amount) = swap_exact_in_amounts(
         swap_amount_in,
         reserve_deposit_vault_amount,
@@ -316,37 +360,82 @@ fn swap_logic(
 
     let token_program_id = user_deposit.account.program_owner;
 
+    // The input (deposit) token definition drives both the deposit vault seed and the protocol PDA.
+    let deposit_token_id = token_core::TokenHolding::try_from(&vault_deposit.account.data)
+        .expect("Swap Logic: AMM Program expects valid token data")
+        .definition_id();
+
+    // The protocol's cut of this swap's fee (in the input token). `swap_fee` is the input the
+    // trader forfeits to the pool; `protocol_fee` is diverted from LPs to the protocol holding.
+    let swap_fee = swap_amount_in
+        .checked_sub(effective_amount_in)
+        .expect("effective_amount_in <= swap_amount_in");
+    let protocol_fee = protocol_fee_amount(swap_fee, protocol_fee_bps);
+
     let mut chained_calls = Vec::new();
+
+    // Calls name accounts by id and carry their authority in `pda_seeds`; the runtime
+    // resolves each id against the transaction's accumulated diff, so later calls see
+    // what earlier ones did.
+    let vault_deposit_id = vault_deposit.account_id;
+    let vault_withdraw_id = vault_withdraw.account_id;
+
+    // 1. user -> deposit vault (full input).
     chained_calls.push(ChainedCall::new(
         token_program_id,
-        vec![user_deposit, vault_deposit],
+        vec![user_deposit.account_id, vault_deposit_id],
         &token_core::Instruction::Transfer {
             amount_to_transfer: swap_amount_in,
         },
     ));
 
-    let mut vault_withdraw = vault_withdraw.clone();
-    vault_withdraw.is_authorized = true;
-
-    let pda_seed = compute_vault_pda_seed(
+    // 2. withdraw vault -> user (output), under the withdraw vault's PDA seed.
+    let withdraw_seed = compute_vault_pda_seed(
         pool_id,
         token_core::TokenHolding::try_from(&vault_withdraw.account.data)
             .expect("Swap Logic: AMM Program expects valid token data")
             .definition_id(),
     );
-
     chained_calls.push(
         ChainedCall::new(
             token_program_id,
-            vec![vault_withdraw, user_withdraw],
+            vec![vault_withdraw_id, user_withdraw.account_id],
             &token_core::Instruction::Transfer {
                 amount_to_transfer: withdraw_amount,
             },
         )
-        .with_pda_seeds(vec![pda_seed]),
+        .with_pda_seeds(vec![withdraw_seed]),
     );
 
-    (chained_calls, swap_amount_in, withdraw_amount)
+    // 3. protocol fee: deposit vault -> protocol-fee holding (input token). Authorized by the
+    //    deposit vault's seed (to debit) and the protocol holding's seed (to create/credit it on
+    //    first use). Only when nonzero.
+    //
+    //    This is the deposit vault's SECOND touch. Under the old pre-state model this had to
+    //    hand-build the post-deposit balance or the runtime rejected the call; ids make the
+    //    runtime resolve call 1's credit itself.
+    if protocol_fee != 0 {
+        chained_calls.push(
+            ChainedCall::new(
+                token_program_id,
+                vec![vault_deposit_id, protocol_fee_holding.account_id],
+                &token_core::Instruction::Transfer {
+                    amount_to_transfer: protocol_fee,
+                },
+            )
+            .with_pda_seeds(vec![
+                compute_vault_pda_seed(pool_id, deposit_token_id),
+                compute_protocol_fee_pda_seed(config_id, deposit_token_id),
+            ]),
+        );
+    }
+
+    // Reserves grow by the input NET of the protocol fee (which left the vault), keeping
+    // `reserve == vault` — LPs keep `swap_fee - protocol_fee` via k-growth.
+    let net_deposit = swap_amount_in
+        .checked_sub(protocol_fee)
+        .expect("protocol_fee <= swap_fee <= swap_amount_in");
+    (chained_calls, net_deposit, withdraw_amount)
 }
 
 #[expect(
@@ -363,23 +452,25 @@ pub fn swap_exact_output(
     user_output_holding: AccountWithMetadata,
     current_tick_account: AccountWithMetadata,
     clock: AccountWithMetadata,
+    protocol_fee_holding: AccountWithMetadata,
     exact_amount_out: u128,
     max_amount_in: u128,
-    amm_program_id: ProgramId,
-) -> (Vec<AccountPostState>, Vec<ChainedCall>) {
+    amm_program_id: AccountId,
+) -> (Vec<AccountStateDiff>, Vec<ChainedCall>) {
     let pool_def_data = validate_swap_setup(&pool, &vault_a, &vault_b);
 
     // The program IDs are taken from the config account, not trusted from a caller-supplied
     // account. Validating the config PDA is also the Program's initialization gate.
     assert_eq!(
-        config.account_id,
-        compute_config_pda(amm_program_id),
-        "Swap exact output: AMM config Account ID does not match PDA"
+        config.account.program_owner, amm_program_id,
+        "Swap exact output: AMM config account must be owned by the AMM Program"
     );
     let config_data = AmmConfig::try_from(&config.account.data)
         .expect("Swap exact output: AMM Program must be initialized before use");
     let token_program_id = config_data.token_program_id;
     let twap_oracle_program_id = config_data.twap_oracle_program_id;
+    let config_id = config.account_id;
+    assert_pool_in_config_namespace(&pool, &config, &pool_def_data, amm_program_id);
     assert_eq!(
         vault_a.account.program_owner, token_program_id,
         "Vault A must be owned by the configured Token Program"
@@ -410,6 +501,13 @@ pub fn swap_exact_output(
         user_holding_b.account.program_owner, token_program_id,
         "User Token B holding must be owned by the configured Token Program"
     );
+    // The protocol fee is taken in the input token, so its holding is the input token's
+    // instance-wide protocol PDA. Checked after confirming the input is part of the pool.
+    assert_eq!(
+        protocol_fee_holding.account_id,
+        compute_protocol_fee_pda(amm_program_id, config_id, token_in_id),
+        "Swap exact output: protocol-fee holding does not match the input token's protocol PDA"
+    );
     // The current tick is refreshed by a chained call to the oracle; validate its PDA and the
     // clock here so the swap is rejected early with an AMM-level error.
     assert_eq!(
@@ -433,8 +531,11 @@ pub fn swap_exact_output(
                 max_amount_in,
                 pool_def_data.reserve_a,
                 pool_def_data.reserve_b,
-                pool_def_data.fees,
+                config_data.swap_fee_bps,
+                config_data.protocol_fee_bps,
+                protocol_fee_holding.clone(),
                 pool.account_id,
+                config_id,
             );
 
             (chained_calls, [deposit_a, 0], [0, withdraw_b])
@@ -448,8 +549,11 @@ pub fn swap_exact_output(
                 max_amount_in,
                 pool_def_data.reserve_b,
                 pool_def_data.reserve_a,
-                pool_def_data.fees,
+                config_data.swap_fee_bps,
+                config_data.protocol_fee_bps,
+                protocol_fee_holding.clone(),
                 pool.account_id,
+                config_id,
             );
 
             (chained_calls, [0, withdraw_a], [deposit_b, 0])
@@ -476,6 +580,7 @@ pub fn swap_exact_output(
         user_holding_output,
         current_tick_account,
         clock,
+        protocol_fee_holding,
         deposit_a,
         withdraw_a,
         deposit_b,
@@ -503,7 +608,10 @@ fn exact_output_swap_logic(
     reserve_deposit_vault_amount: u128,
     reserve_withdraw_vault_amount: u128,
     fee_bps: u128,
+    protocol_fee_bps: u128,
+    protocol_fee_holding: AccountWithMetadata,
     pool_id: AccountId,
+    config_id: AccountId,
 ) -> (Vec<ChainedCall>, u128, u128) {
     // Guard: exact_amount_out must be nonzero
     assert_ne!(exact_amount_out, 0, "Exact amount out must be nonzero");
@@ -514,10 +622,10 @@ fn exact_output_swap_logic(
         "Exact amount out exceeds reserve"
     );
 
-    // Required gross input via the shared amm_core::swap_exact_out_amounts (same
-    // pricing as the off-chain exact-output quote). The `amount_out < reserve`
-    // guard above means it always resolves.
-    let (_, deposit_amount) = swap_exact_out_amounts(
+    // Required gross input and the effective (fee-adjusted) input via the shared
+    // amm_core::swap_exact_out_amounts (same pricing as the off-chain exact-output quote). The
+    // `amount_out < reserve` guard above means it always resolves.
+    let (effective_amount_in, deposit_amount) = swap_exact_out_amounts(
         exact_amount_out,
         reserve_deposit_vault_amount,
         reserve_withdraw_vault_amount,
@@ -533,35 +641,71 @@ fn exact_output_swap_logic(
 
     let token_program_id = user_deposit.account.program_owner;
 
+    // The input (deposit) token definition drives both the deposit vault seed and the protocol PDA.
+    let deposit_token_id = token_core::TokenHolding::try_from(&vault_deposit.account.data)
+        .expect("Exact Output Swap Logic: AMM Program expects valid token data")
+        .definition_id();
+
+    // The protocol's cut of this swap's fee (in the input token).
+    let swap_fee = deposit_amount
+        .checked_sub(effective_amount_in)
+        .expect("effective_amount_in <= deposit_amount");
+    let protocol_fee = protocol_fee_amount(swap_fee, protocol_fee_bps);
+
     let mut chained_calls = Vec::new();
+
+    let vault_deposit_id = vault_deposit.account_id;
+    let vault_withdraw_id = vault_withdraw.account_id;
+
+    // 1. user -> deposit vault (full required input).
     chained_calls.push(ChainedCall::new(
         token_program_id,
-        vec![user_deposit, vault_deposit],
+        vec![user_deposit.account_id, vault_deposit_id],
         &token_core::Instruction::Transfer {
             amount_to_transfer: deposit_amount,
         },
     ));
 
-    let mut vault_withdraw = vault_withdraw;
-    vault_withdraw.is_authorized = true;
-
-    let pda_seed = compute_vault_pda_seed(
+    // 2. withdraw vault -> user (exact output), under the withdraw vault's PDA seed.
+    let withdraw_seed = compute_vault_pda_seed(
         pool_id,
         token_core::TokenHolding::try_from(&vault_withdraw.account.data)
             .expect("Exact Output Swap Logic: AMM Program expects valid token data")
             .definition_id(),
     );
-
     chained_calls.push(
         ChainedCall::new(
             token_program_id,
-            vec![vault_withdraw, user_withdraw],
+            vec![vault_withdraw_id, user_withdraw.account_id],
             &token_core::Instruction::Transfer {
                 amount_to_transfer: exact_amount_out,
             },
         )
-        .with_pda_seeds(vec![pda_seed]),
+        .with_pda_seeds(vec![withdraw_seed]),
     );
 
-    (chained_calls, deposit_amount, exact_amount_out)
+    // 3. protocol fee: deposit vault -> protocol-fee holding (input token), same as the exact-input
+    //    path. Only when nonzero. Second touch of the deposit vault: the runtime resolves call 1's
+    //    credit from the transaction's diff, so there is nothing to hand-build here.
+    if protocol_fee != 0 {
+        chained_calls.push(
+            ChainedCall::new(
+                token_program_id,
+                vec![vault_deposit_id, protocol_fee_holding.account_id],
+                &token_core::Instruction::Transfer {
+                    amount_to_transfer: protocol_fee,
+                },
+            )
+            .with_pda_seeds(vec![
+                compute_vault_pda_seed(pool_id, deposit_token_id),
+                compute_protocol_fee_pda_seed(config_id, deposit_token_id),
+            ]),
+        );
+    }
+
+    // Reserves grow by the input NET of the protocol fee (which left the vault).
+    let net_deposit = deposit_amount
+        .checked_sub(protocol_fee)
+        .expect("protocol_fee <= swap_fee <= deposit_amount");
+    (chained_calls, net_deposit, exact_amount_out)
 }

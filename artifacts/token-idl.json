@@ -196,6 +196,25 @@
       "variant_index": 6
     },
     {
+      "name": "print_nft",
+      "accounts": [
+        {
+          "name": "master_account",
+          "writable": true,
+          "signer": true,
+          "init": false
+        },
+        {
+          "name": "printed_account",
+          "writable": true,
+          "signer": true,
+          "init": true
+        }
+      ],
+      "args": [],
+      "variant_index": 7
+    },
+    {
       "name": "set_authority",
       "accounts": [
         {
@@ -240,25 +259,6 @@
         }
       ],
       "variant_index": 9
-    },
-    {
-      "name": "print_nft",
-      "accounts": [
-        {
-          "name": "master_account",
-          "writable": true,
-          "signer": true,
-          "init": false
-        },
-        {
-          "name": "printed_account",
-          "writable": true,
-          "signer": true,
-          "init": true
-        }
-      ],
-      "args": [],
-      "variant_index": 7
     }
   ],
   "accounts": [
@@ -400,6 +400,44 @@
         },
         {
           "name": "Expanded"
+        }
+      ]
+    },
+    {
+      "name": "NewTokenDefinition",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "Fungible",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string"
+            },
+            {
+              "name": "total_supply",
+              "type": "u128"
+            },
+            {
+              "name": "mint_authority",
+              "type": {
+                "option": "account_id"
+              }
+            }
+          ]
+        },
+        {
+          "name": "NonFungible",
+          "fields": [
+            {
+              "name": "name",
+              "type": "string"
+            },
+            {
+              "name": "printable_supply",
+              "type": "u128"
+            }
+          ]
         }
       ]
     }

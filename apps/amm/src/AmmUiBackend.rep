@@ -5,8 +5,8 @@
 class AmmUiBackend
 {
     PROP(bool isWalletOpen READONLY)
-    // False while startup or reconnect is still resolving wallet state. This
-    // stays distinct from isWalletOpen because a disconnected wallet is ready.
+    // False while startup, reconnect, or a failed synchronization is unresolved.
+    // This stays distinct from isWalletOpen because a disconnected wallet is ready.
     PROP(bool walletStateReady READONLY)
     PROP(bool walletExists READONLY)
     PROP(QString configPath READONLY)
@@ -18,6 +18,42 @@ class AmmUiBackend
     // Whether the configured sequencer answered the last reachability probe.
     // Defaults true so the UI doesn't flash a warning before the first check.
     PROP(bool sequencerReachable READONLY)
+    // Funded public wallet account that pays every submit's fee (LEZ charges
+    // public transactions). Empty when none is funded; submits then fail with
+    // fee_payer_required (an empty hash for the swaps). Defaults to the
+    // best-funded account.
+    PROP(QString feePayerId READONLY)
+    // Wallet startup and refresh state, including asynchronous open failures.
+    PROP(QString syncStatus READONLY)
+    PROP(QString syncError READONLY)
+    // Bumps whenever RegistryLoader publishes a known-tokens / known-pools
+    // snapshot so QML replicas re-fetch tokenList()/poolList()/resolveTokens().
+    // Starts at 0; a fetch that fails without publishing does not bump it.
+    PROP(int registryRevision READONLY)
+    // Fences swap confirmations across wallet, sequencer and registry changes.
+    PROP(int swapContextRevision READONLY)
+    // The user-configured registry URL, persisted as a global (per-user) setting
+    // and edited in Settings. This is the saved value, not necessarily
+    // the effective source: nonempty local-file env vars win, then AMM_REGISTRY_URL,
+    // then this value (see tokenList()). saveRegistryUrl() writes it.
+    PROP(QString registryUrl READONLY)
+    // The id of the network the registry data is currently filtered to (see
+    // networks/selectNetwork()). Empty for local / none sources. Lets the network
+    // picker mark the current selection; updates on each registry refresh / pick.
+    PROP(QString activeNetwork READONLY)
+    // The registry's declared networks as [{ id, name }] for the network picker
+    // (empty for local / none sources). Auto-syncs on each registry refresh / pick.
+    PROP(QVariantList networks READONLY)
+    // Atomic provenance/status for Settings: source identifies the published
+    // snapshot; snapshotUrl its origin; effectiveUrl the current request target.
+    // override names the environment variables taking precedence over registryUrl.
+    // loading and error describe revalidation, independently of the snapshot.
+    PROP(QVariantMap registryStatus READONLY)
+    PROP(bool initialSync READONLY)
+    PROP(bool syncProgressKnown READONLY)
+    PROP(int syncCurrentBlock READONLY)
+    PROP(int syncTargetBlock READONLY)
+    PROP(int syncRemainingBlocks READONLY)
 
     // Account management
     SLOT(QString createAccountPublic())
@@ -38,16 +74,22 @@ class AmmUiBackend
     SLOT(bool openExisting())
     // Close this app's wallet view (lock); does not delete the wallet and, in
     // Basecamp, does not close the wallet other apps share.
+    SLOT(void cancelSync())
     SLOT(void disconnectWallet())
+    // Pick the fee payer (persisted per app). False unless it is a funded
+    // public account in the open wallet.
+    SLOT(bool setFeePayer(QString accountId))
 
     // AMM
-    // Derives the AMM pool PDA for (defAHex, defBHex) from the deployed AMM program
-    // binary (see AMM_PROGRAM_BIN — a RISC Zero ProgramBinary .bin, not a raw ELF)
-    // and reads/decodes the pool account. On success `{ status:"ok", error:"", poolId,
+    // Derives the AMM pool PDA for (defAHex, defBHex) from the deployed AMM program id
+    // (the active registry network's, else AMM_PROGRAM_ID — the program's deployed
+    // header account) and reads/decodes the pool account. On success `{ status:"ok", error:"", poolId,
     // defAHex, defBHex, vaultAId, vaultBId, lpDefinitionId, reserveA, reserveB,
     // liquiditySupply, feeBps }` (A/B oriented to the requested order); otherwise
     // `{ status:"error", error:<code> }` — `no_pool` for the ordinary "no pool /
-    // no liquidity yet" state, else no_program_bin / amm_not_initialized / bad_config.
+    // no liquidity yet" state, else no_program_bin / amm_not_initialized / bad_config /
+    // pool_read_failed / pool_address_occupied. Every pool-reading call below reports a
+    // failed pool read and an occupied pool address with those same two codes.
     SLOT(QVariantMap resolvePoolAccount(QString defAHex, QString defBHex))
     // Decodes the singleton AMM config account: `{ status:"ok", error:"", configId,
     // ammProgramId, authority, tokenProgramId, twapOracleProgramId }` (ids base58), or
@@ -64,7 +106,8 @@ class AmmUiBackend
     // (chained into the oracle, seeded from validated pool state — nothing signs). Return
     // { status:"ok", error:"", transactionId:<hex> } or { status:"error", error:<code> }
     // (wallet_unavailable, config_missing, invalid_token_id, invalid_window, same_token_pair,
-    // config_unavailable, already_exists, wallet_submission_failed, backend_error).
+    // config_unavailable, no_pool, pool_read_failed, pool_address_occupied,
+    // account_read_failed, already_exists, wallet_submission_failed, backend_error).
     SLOT(QVariantMap createPriceObservations(QVariantMap request))
     SLOT(QVariantMap createOraclePriceAccount(QVariantMap request))
     // Submits a real on-chain SwapExactInput transaction against the pool for
@@ -73,10 +116,10 @@ class AmmUiBackend
     // timestamp in MILLISECONDS (matches amm_core's SwapExactInput deadline —
     // passing seconds would expire the swap immediately once deadline handling
     // is enforced). Returns the tx hash, or an empty string on failure
-    // (no pool, unreadable AMM_PROGRAM_BIN, bad inputs, or a failed tx).
+    // (no pool, no AMM program id, bad inputs, or a failed tx).
     SLOT(QString swapExactInput(QString defAHex, QString defBHex, QString userInputHoldingHex, QString userOutputHoldingHex, QString amountInDecimal, QString minOutDecimal, QString deadlineDecimal))
     // Server-side SwapExactInput preview for (tokenInHex, tokenOutHex): reads the
-    // pool and returns { status:"ok", error:"", expectedOutRaw, minReceivedRaw,
+    // pool and returns { status:"ok", error:"", expectedOut, minReceived,
     // priceImpactBps }, oriented and priced via the shared on-chain formula.
     // amountInDecimal is a decimal-string base-unit amount; slippageBps is basis
     // points. On failure { status:"error", error:<code> } — no_pool,
@@ -84,7 +127,7 @@ class AmmUiBackend
     // backend_error. Read-only, no submission.
     SLOT(QVariantMap swapExactInQuote(QString tokenInHex, QString tokenOutHex, QString amountInDecimal, int slippageBps))
     // Server-side SwapExactOutput preview for (tokenInHex, tokenOutHex): reads the
-    // pool and returns { status:"ok", error:"", requiredInRaw, maxInRaw,
+    // pool and returns { status:"ok", error:"", requiredIn, maxIn,
     // priceImpactBps } — the input needed for the desired output and the slippage
     // ceiling on it — oriented and priced via the shared on-chain formula.
     // amountOutDecimal is a decimal-string base-unit amount; slippageBps is basis
@@ -98,18 +141,40 @@ class AmmUiBackend
     // deadlineDecimal is a decimal-string u64 unix timestamp in MILLISECONDS.
     // Same return contract as swapExactInput (tx hash, empty string on failure).
     SLOT(QString swapExactOutput(QString defAHex, QString defBHex, QString userInputHoldingHex, QString userOutputHoldingHex, QString amountOutDecimal, QString maxInDecimal, QString deadlineDecimal))
-    // Reads the token list config at TOKENS_CONFIG (absolute path, JSON array
-    // of { symbol, name, definitionId, holding, decimals }) and returns it as
-    // a QVariantList of QVariantMap entries. Read app-side (like poolList); ids
-    // pass through as configured (base58 or hex) and the swap/quote module
-    // methods normalize them. Returns an empty list if TOKENS_CONFIG is
-    // unset/unreadable/invalid.
+    // Submits the exact confirmed intent: { contextRevision, swapMode,
+    // sellDefinitionId, buyDefinitionId, sellHoldingId, buyHoldingId, amount,
+    // bound, deadline }. Rejects a changed source-side context even when its
+    // new revision has not reached the QML replica yet. Returns {status, error,
+    // txHash}; swap_context_changed requires a fresh preview and confirmation.
+    SLOT(QVariantMap confirmedSwap(QVariantMap request))
+    // Returns the current RegistryLoader token snapshot as QVariantMap entries:
+    // { symbol, name, definitionId, holding, decimals }. No file/network/chain read
+    // occurs in this slot. Entries need a nonempty definitionId; ids pass through
+    // as supplied (base58 or hex). Missing holding/name/symbol become "", decimals 0.
+    //
+    // Shared tokenList()/poolList() source precedence on refreshRegistry(), from
+    // environment read once at startup:
+    // - Either nonempty TOKENS_CONFIG or AMM_POOLS_CONFIG selects "local" for BOTH
+    //   lists: bare JSON arrays, no network filtering or remote fallback. Each
+    //   missing/unreadable/invalid file yields an empty corresponding list.
+    // - Otherwise nonempty AMM_REGISTRY_URL overrides the saved registryUrl.
+    //   With neither URL, "none" publishes empty lists; there is no default URL.
+    // - A URL fetch publishes "remote", filtered to activeNetwork. If both lists
+    //   are empty, the loader first tries a disk "cache" whose stored URL matches
+    //   the requested URL. Cache is local storage of a prior registry document.
+    //   An existing snapshot stays visible during the fetch, including after a
+    //   URL change. Network errors or non-object JSON retain that snapshot; a JSON
+    //   object without a usable network publishes empty lists. See registryRevision.
+    //
+    // List metadata is source-provided: the loader verifies no registry signature
+    // and does not check symbol/name or token/pool identities against chain state.
+    // Cache storage does not add authenticity. Labels are not proof of identity.
     SLOT(QVariantList tokenList())
 
     // Server-side create-pool preview from the two deposit amounts. `request`
-    // carries { tokenAId, tokenBId, amountARaw, amountBRaw } (ids hex or base58;
+    // carries { tokenAId, tokenBId, amountA, amountB } (ids hex or base58;
     // amounts decimal-string base units). Returns { status:"ok", error:"",
-    // amountARaw, amountBRaw, expectedLpRaw, lockedLpRaw, initialPriceRaw } — the
+    // amountA, amountB, expectedLp, lockedLp, initialPrice } — the
     // LP the creator receives and the opening price, via the shared on-chain math.
     // On failure { status:"error", error:<code> } — invalid_token_id,
     // same_token_pair, amount_too_low, amount_required, bad_amount, backend_error.
@@ -117,46 +182,72 @@ class AmmUiBackend
     // PDA nor the pricing).
     SLOT(QVariantMap createPoolQuote(QVariantMap request))
     // Server-side add-liquidity preview from the two max deposit amounts. `request`
-    // carries { tokenAId, tokenBId, maxAmountARaw, maxAmountBRaw, slippageBps } (ids hex or
-    // base58). Reads the pool and returns { status:"ok", error:"", amountARaw, amountBRaw
-    // (the actual ratio-matched deposits, display order), expectedLpRaw, minimumLpRaw (the
-    // slippage floor on the LP minted — the submit's min_amount_liquidity), priceRaw }. On
+    // carries { tokenAId, tokenBId, maxAmountA, maxAmountB, slippageBps } (ids hex or
+    // base58). Reads the pool and returns { status:"ok", error:"", amountA, amountB
+    // (the actual ratio-matched deposits, display order), expectedLp, minimumLp (the
+    // slippage floor on the LP minted — the submit's min_amount_liquidity), price,
+    // lpDefinitionId (the pool's LP token, base58 — so the UI can offer existing LP
+    // holdings as the mint destination) }. On
     // failure { status:"error", error:<code> } — no_pool, pair_mismatch, invalid_token_id,
     // invalid_slippage, amount_too_low, minimum_lp_zero, bad_amount, backend_error.
     // Read-only, no submission.
     SLOT(QVariantMap addLiquidityQuote(QVariantMap request))
     // Submits a NewDefinition transaction creating the pool for the request's pair.
     // `request` carries { tokenAId, tokenBId, holdingAId, holdingBId, lpHoldingId,
-    // amountARaw, amountBRaw, feeBps, deadlineMs } (ids hex or base58; amounts/deadline
+    // amountA, amountB, feeBps, deadlineMs } (ids hex or base58; amounts/deadline
     // decimal strings). A new pool has no existing LP holding, so the caller supplies
     // lpHoldingId — a fresh account it created via createAccountPublic(); the backend
     // just forwards to the module and creates no wallet accounts here. Returns
     // { status:"ok", error:"", transactionId:<hex tx hash> } on success, else
     // { status:"error", error:<code> } (wallet_unavailable, config_missing,
     // invalid_account_id, bad_amount, bad_fee_bps_amount, invalid_fee_tier,
+    // already_exists, pool_read_failed, pool_address_occupied,
     // wallet_submission_failed, backend_error).
     SLOT(QVariantMap createPool(QVariantMap request))
     // Submits an AddLiquidity transaction into the request's existing pool. `request`
-    // carries { tokenAId, tokenBId, holdingAId, holdingBId, lpHoldingId, maxAmountARaw,
-    // maxAmountBRaw, minLpRaw, deadlineMs } (ids hex or base58; amounts/deadline decimal
-    // strings). minLpRaw is the slippage floor on the LP minted; lpHoldingId is a fresh
+    // carries { tokenAId, tokenBId, holdingAId, holdingBId, lpHoldingId, maxAmountA,
+    // maxAmountB, minLp, deadlineMs } (ids hex or base58; amounts/deadline decimal
+    // strings). minLp is the slippage floor on the LP minted; lpHoldingId is a fresh
     // holding the caller supplies (the flow creates it) to receive the minted LP — the
     // backend forwards and creates no wallet accounts. Returns
     // { status:"ok", error:"", transactionId:<hex tx hash> } on success, else
     // { status:"error", error:<code> } (wallet_unavailable, config_missing,
     // invalid_account_id, bad_amount, no_pool, wallet_submission_failed, backend_error).
     SLOT(QVariantMap addLiquidity(QVariantMap request))
+    // Server-side remove-liquidity preview: burning `lpAmount` returns the
+    // proportional share of each reserve. `request` carries { tokenAId, tokenBId,
+    // lpAmount, slippageBps } (ids hex or base58). Reads the pool and returns
+    // { status:"ok", error:"", amountA, amountB (the withdrawals, display
+    // order), minimumAmountA, minimumAmountB (the slippage floors the submit
+    // enforces), price }. On failure { status:"error", error:<code> } —
+    // no_pool, pair_mismatch, invalid_token_id, invalid_slippage,
+    // insufficient_pool_liquidity, amount_too_low, minimum_amount_zero,
+    // bad_amount, config_missing, backend_error. Read-only, no submission.
+    SLOT(QVariantMap removeLiquidityQuote(QVariantMap request))
+    // Submits a RemoveLiquidity transaction against the request's pool. `request`
+    // carries { tokenAId, tokenBId, holdingAId, holdingBId, lpHoldingId, lpAmount,
+    // minAmountA, minAmountB, deadlineMs } (ids hex or base58;
+    // amounts/deadline decimal strings). Unlike createPool/addLiquidity nothing
+    // fresh is created: lpHoldingId is the existing holding burned from, and the
+    // token a/b holdings receive the withdrawal. minAmount*Raw are the slippage
+    // floors. Returns { status:"ok", error:"", transactionId:<hex tx hash> } on
+    // success, else { status:"error", error:<code> } (wallet_unavailable,
+    // config_missing, invalid_account_id, bad_amount, no_pool,
+    // wallet_submission_failed, backend_error).
+    SLOT(QVariantMap removeLiquidity(QVariantMap request))
     // Lists the connected wallet's fungible token holdings for the account
     // selector: [{ accountId, accountType:"TokenHolding", definitionId,
     // definitionIdHex, balanceRaw }] — one row per holding account, every token,
     // including zero-balance holdings. The selector narrows to a token by id.
     SLOT(QVariantList tokenHoldings())
-    // Reads the known-pools config at AMM_POOLS_CONFIG (absolute path, JSON array
-    // of { tokenA, tokenB, feeBps, poolId, tokenADefinitionId, tokenBDefinitionId })
-    // and returns it as a QVariantList of QVariantMap entries. tokenA/tokenB are
-    // display symbols; the id fields identify the pool on-chain. Returns an empty
-    // list if AMM_POOLS_CONFIG is unset/unreadable/invalid. This is app config, not
-    // an on-chain read, so it lives in the backend rather than the amm_module.
+    // Returns the current RegistryLoader pool snapshot as QVariantMap entries:
+    // { tokenA, tokenB, poolId, tokenADefinitionId, tokenBDefinitionId }.
+    // Shares tokenList()'s "local" / "remote" / "cache" / "none" source precedence,
+    // cache behavior and trust limits. No file/network/chain read occurs here.
+    // tokenA/tokenB are required source-provided display symbols; id fields pass
+    // through when present and are not verified here. Fee data is read separately
+    // from the AMM config. Missing/invalid AMM_POOLS_CONFIG empties this list only
+    // when local mode is selected; an unset path does not disable a remote registry.
     SLOT(QVariantList poolList())
 
     // The AMM's supported fee tiers as raw basis points, ascending: [1, 5, 30,
@@ -166,7 +257,7 @@ class AmmUiBackend
     SLOT(QVariantList feeTiers())
 
     // Resolves the liquidity token selector's rows. The backend owns the id set:
-    // the configured tokens (TOKENS_CONFIG) plus the user's persisted custom tokens
+    // the current registry token snapshot plus the user's persisted custom tokens
     // (see addCustomToken) — the same "known list" shape the swap side shows. Tokens
     // the wallet merely holds are NOT auto-listed; add an unlisted one by id. Returns
     // [{ definitionId (base58), name, totalSupply, holdingId, balance }] — every row
@@ -178,4 +269,20 @@ class AmmUiBackend
     // and returns { ok: true, token: <row> } with the resolved row; on an unresolvable /
     // non-fungible id returns { ok: false, error: "unresolved" } and persists nothing.
     SLOT(QVariantMap addCustomToken(QString tokenId))
+
+    // Refreshes RegistryLoader using tokenList()'s source precedence. Local files
+    // load synchronously; URL fetches are asynchronous and may first serve cache.
+    // Bumps registryRevision when a snapshot is published so QML re-fetches lists.
+    SLOT(void refreshRegistry())
+
+    // Persists the registry URL as a global (per-user) setting and re-loads the
+    // registry using tokenList()'s source precedence. Updates the registryUrl PROP.
+    // An empty url clears the saved setting; local files or AMM_REGISTRY_URL may
+    // still provide a source. Called by the config field.
+    SLOT(void saveRegistryUrl(QString url))
+
+    // Switches the active network to `id` (from the networks list): re-filters the
+    // loaded registry's tokens/pools and re-adopts its program id with no re-fetch,
+    // then bumps registryRevision and updates activeNetwork.
+    SLOT(void selectNetwork(QString id))
 }

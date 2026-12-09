@@ -1,13 +1,11 @@
 use alloy_primitives::U256;
 use amm_core::{
     compute_config_pda, compute_liquidity_token_pda, compute_lp_lock_holding_pda, compute_pool_pda,
-    compute_vault_pda, isqrt_product, AmmConfig, Instruction, PoolDefinition, MINIMUM_LIQUIDITY,
+    compute_protocol_fee_pda, compute_vault_pda, isqrt_product, AmmConfig, Instruction,
+    PoolDefinition, MINIMUM_LIQUIDITY,
 };
 use clock_core::CLOCK_01_PROGRAM_ACCOUNT_ID;
-use nssa_core::{
-    account::{Account, AccountId, Data, Nonce},
-    program::ProgramId,
-};
+use lee_core::account::{Account, AccountId, Data, Nonce};
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use token_core::{TokenDefinition, TokenHolding};
@@ -17,7 +15,7 @@ use twap_oracle_core::{
 };
 
 use super::{
-    admin::transfer_ownership_plan,
+    admin::{transfer_ownership_plan, withdraw_protocol_fees_plan},
     config::config_account as decode_config_account,
     context::resolve_tokens,
     holding::{select_holding, SelectedHolding},
@@ -27,18 +25,18 @@ use super::{
     swap::{swap_exact_in_plan, swap_exact_out_plan},
     ConfigAccountRequest, CreateOraclePriceAccountPlanRequest, CreatePriceObservationsPlanRequest,
     PairIdsRequest, ResolveTokensRequest, SwapExactInPlanRequest, SwapExactOutPlanRequest,
-    TransferOwnershipPlanRequest,
+    TransferOwnershipPlanRequest, WithdrawProtocolFeesPlanRequest,
 };
 use crate::{
-    account::{account_id_hex, account_read, decode_account, program_id_base58, program_id_bytes},
+    account::{account_id_hex, account_read, decode_account, program_id_base58},
     AccountRead,
 };
 
-const AMM_PROGRAM: ProgramId = [11; 8];
-const TOKEN_PROGRAM: ProgramId = [22; 8];
-const TWAP_PROGRAM: ProgramId = [33; 8];
+const AMM_PROGRAM: AccountId = AccountId::new([11; 32]);
+const TOKEN_PROGRAM: AccountId = AccountId::new([22; 32]);
+const TWAP_PROGRAM: AccountId = AccountId::new([33; 32]);
 
-fn account(owner: ProgramId, data: Data) -> Account {
+fn account(owner: AccountId, data: Data) -> Account {
     Account {
         program_owner: owner,
         balance: 0,
@@ -51,6 +49,13 @@ fn default_read(id: AccountId) -> AccountRead {
     account_read(id, &Account::default())
 }
 
+/// The namespace root (config PDA id) the tests derive pools under. A fixed `(owner, nonce)`
+/// instance under `AMM_PROGRAM`; the pool derivations and the config `account_read` id must both
+/// use this so `derive_pair` (which reads the config's id back) lines up with the expected pools.
+fn config_id() -> AccountId {
+    compute_config_pda(AMM_PROGRAM, AccountId::new([0x50; 32]), [0; 32])
+}
+
 fn config_account() -> Account {
     account(
         AMM_PROGRAM,
@@ -58,6 +63,8 @@ fn config_account() -> Account {
             token_program_id: TOKEN_PROGRAM,
             twap_oracle_program_id: TWAP_PROGRAM,
             authority: AccountId::new([7; 32]),
+            swap_fee_bps: 30,
+            protocol_fee_bps: 2_000,
         }),
     )
 }
@@ -87,8 +94,8 @@ fn token_holding(definition_id: AccountId, balance: u128) -> Account {
 fn ids() -> PairIds {
     let token_a = AccountId::new([2; 32]);
     let token_b = AccountId::new([1; 32]);
-    let config = compute_config_pda(AMM_PROGRAM);
-    let pool = compute_pool_pda(AMM_PROGRAM, token_a, token_b);
+    let config = config_id();
+    let pool = compute_pool_pda(AMM_PROGRAM, config, token_a, token_b);
     PairIds {
         token_a,
         token_b,
@@ -105,7 +112,7 @@ fn ids() -> PairIds {
 }
 
 fn amm_program_id() -> String {
-    hex::encode(program_id_bytes(AMM_PROGRAM))
+    account_id_hex(AMM_PROGRAM)
 }
 
 #[test]
@@ -151,7 +158,7 @@ fn highest_balance_holding_wins_then_lowest_id() {
 fn pair_manifest_uses_canonical_ids_and_current_program_types() {
     let token_a = AccountId::new([2; 32]);
     let token_b = AccountId::new([1; 32]);
-    let config_id = compute_config_pda(AMM_PROGRAM);
+    let config_id = config_id();
     let result = pair_ids(PairIdsRequest {
         amm_program_id: amm_program_id(),
         config: account_read(config_id, &config_account()),
@@ -164,7 +171,7 @@ fn pair_manifest_uses_canonical_ids_and_current_program_types() {
     assert_eq!(result["tokenBId"], account_id_hex(token_b));
     assert_eq!(
         result["poolId"],
-        account_id_hex(compute_pool_pda(AMM_PROGRAM, token_a, token_b))
+        account_id_hex(compute_pool_pda(AMM_PROGRAM, config_id, token_a, token_b))
     );
 }
 
@@ -203,7 +210,7 @@ fn resolve_tokens_returns_lean_rows_held_first_and_omits_unresolvable() {
     let held = AccountId::new([2; 32]);
     let listed = AccountId::new([5; 32]);
     let missing = AccountId::new([9; 32]); // requested but no definition read supplied
-    let config_id = compute_config_pda(AMM_PROGRAM);
+    let config_id = config_id();
 
     let value = resolve_tokens(ResolveTokensRequest {
         amm_program_id: amm_program_id(),
@@ -249,7 +256,7 @@ fn resolve_tokens_returns_lean_rows_held_first_and_omits_unresolvable() {
 
 #[test]
 fn transfer_ownership_plan_targets_config_and_current_admin() {
-    let config_id = compute_config_pda(AMM_PROGRAM);
+    let config_id = config_id();
     let new_authority = AccountId::new([5; 32]);
     let plan = transfer_ownership_plan(TransferOwnershipPlanRequest {
         amm_program_id: amm_program_id(),
@@ -270,15 +277,15 @@ fn transfer_ownership_plan_targets_config_and_current_admin() {
     assert_eq!(plan["signingRequirements"], json!([false, true]));
 
     // The instruction decodes back to UpdateConfig { new_authority }.
-    let words: Vec<u32> = plan["instruction"]
+    let bytes: Vec<u8> = plan["instruction"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|word| word.as_u64().unwrap() as u32)
+        .map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap())
         .collect();
     let Instruction::UpdateConfig {
         new_authority: decoded,
-    } = risc0_zkvm::serde::from_slice(&words).unwrap()
+    } = borsh::from_slice(&bytes).unwrap()
     else {
         panic!("expected UpdateConfig");
     };
@@ -286,11 +293,55 @@ fn transfer_ownership_plan_targets_config_and_current_admin() {
 }
 
 #[test]
+fn withdraw_protocol_fees_plan_targets_protocol_pda_destination_and_admin() {
+    let config_id = config_id();
+    let token_def = AccountId::new([3; 32]);
+    let destination = AccountId::new([8; 32]);
+    let plan = withdraw_protocol_fees_plan(WithdrawProtocolFeesPlanRequest {
+        amm_program_id: amm_program_id(),
+        config: account_read(config_id, &config_account()),
+        token_definition_id: account_id_hex(token_def),
+        destination_id: account_id_hex(destination),
+        amount: "500".into(),
+    })
+    .unwrap();
+
+    // Accounts: [config, protocol-fee PDA (for token_def), destination, admin authority (signs)].
+    // The admin is [7; 32] (the config_account fixture's authority); the protocol-fee holding is
+    // the instance-wide PDA for token_def; `amount` is instruction data, not an account.
+    assert_eq!(
+        plan["accountIds"],
+        json!([
+            account_id_hex(config_id),
+            account_id_hex(compute_protocol_fee_pda(AMM_PROGRAM, config_id, token_def)),
+            account_id_hex(destination),
+            account_id_hex(AccountId::new([7; 32])),
+        ])
+    );
+    assert_eq!(
+        plan["signingRequirements"],
+        json!([false, false, false, true])
+    );
+
+    // The instruction decodes back to WithdrawProtocolFees { amount }.
+    let bytes: Vec<u8> = plan["instruction"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap())
+        .collect();
+    let Instruction::WithdrawProtocolFees { amount } = borsh::from_slice(&bytes).unwrap() else {
+        panic!("expected WithdrawProtocolFees");
+    };
+    assert_eq!(amount, 500);
+}
+
+#[test]
 fn create_price_observations_plan_targets_the_window_feed_accounts() {
     let token_a = AccountId::new([2; 32]);
     let token_b = AccountId::new([1; 32]);
-    let config_id = compute_config_pda(AMM_PROGRAM);
-    let pool = compute_pool_pda(AMM_PROGRAM, token_a, token_b);
+    let config_id = config_id();
+    let pool = compute_pool_pda(AMM_PROGRAM, config_id, token_a, token_b);
     let window = 3_600_000_u64;
 
     let plan = create_price_observations_plan(CreatePriceObservationsPlanRequest {
@@ -318,14 +369,14 @@ fn create_price_observations_plan_targets_the_window_feed_accounts() {
         json!([false, false, false, false, false])
     );
 
-    let words: Vec<u32> = plan["instruction"]
+    let bytes: Vec<u8> = plan["instruction"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|word| word.as_u64().unwrap() as u32)
+        .map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap())
         .collect();
     let Instruction::CreatePriceObservations { window_duration } =
-        risc0_zkvm::serde::from_slice(&words).unwrap()
+        borsh::from_slice(&bytes).unwrap()
     else {
         panic!("expected CreatePriceObservations");
     };
@@ -336,8 +387,8 @@ fn create_price_observations_plan_targets_the_window_feed_accounts() {
 fn create_oracle_price_account_plan_targets_the_window_price_account() {
     let token_a = AccountId::new([2; 32]);
     let token_b = AccountId::new([1; 32]);
-    let config_id = compute_config_pda(AMM_PROGRAM);
-    let pool = compute_pool_pda(AMM_PROGRAM, token_a, token_b);
+    let config_id = config_id();
+    let pool = compute_pool_pda(AMM_PROGRAM, config_id, token_a, token_b);
     let window = 900_000_u64;
 
     let plan = create_oracle_price_account_plan(CreateOraclePriceAccountPlanRequest {
@@ -364,14 +415,14 @@ fn create_oracle_price_account_plan_targets_the_window_price_account() {
         json!([false, false, false, false])
     );
 
-    let words: Vec<u32> = plan["instruction"]
+    let bytes: Vec<u8> = plan["instruction"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|word| word.as_u64().unwrap() as u32)
+        .map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap())
         .collect();
     let Instruction::CreateOraclePriceAccount { window_duration } =
-        risc0_zkvm::serde::from_slice(&words).unwrap()
+        borsh::from_slice(&bytes).unwrap()
     else {
         panic!("expected CreateOraclePriceAccount");
     };
@@ -379,8 +430,36 @@ fn create_oracle_price_account_plan_targets_the_window_price_account() {
 }
 
 #[test]
+fn oracle_setup_plans_enforce_the_guest_window_minimum() {
+    let minimum = u64::from(twap_oracle_core::OBSERVATIONS_CAPACITY);
+    for window in [0, 1, minimum - 1, minimum] {
+        let observations = create_price_observations_plan(CreatePriceObservationsPlanRequest {
+            amm_program_id: amm_program_id(),
+            config: account_read(config_id(), &config_account()),
+            token_a_id: account_id_hex(AccountId::new([2; 32])),
+            token_b_id: account_id_hex(AccountId::new([1; 32])),
+            window_duration_ms: window,
+        });
+        let price = create_oracle_price_account_plan(CreateOraclePriceAccountPlanRequest {
+            amm_program_id: amm_program_id(),
+            config: account_read(config_id(), &config_account()),
+            token_a_id: account_id_hex(AccountId::new([2; 32])),
+            token_b_id: account_id_hex(AccountId::new([1; 32])),
+            window_duration_ms: window,
+        });
+        if window < minimum {
+            assert_eq!(observations.unwrap_err(), "invalid_window");
+            assert_eq!(price.unwrap_err(), "invalid_window");
+        } else {
+            assert!(observations.is_ok());
+            assert!(price.is_ok());
+        }
+    }
+}
+
+#[test]
 fn config_account_decodes_authority_and_program_ids() {
-    let config_id = compute_config_pda(AMM_PROGRAM);
+    let config_id = config_id();
     let value = decode_config_account(ConfigAccountRequest {
         amm_program_id: amm_program_id(),
         config: account_read(config_id, &config_account()),
@@ -396,11 +475,15 @@ fn config_account_decodes_authority_and_program_ids() {
         value["twapOracleProgramId"],
         program_id_base58(TWAP_PROGRAM)
     );
+    // The instance-wide swap fee and protocol-fee split are surfaced from the config (the fixture
+    // sets 30 bps swap fee, 2000 bps = 20% of it to the protocol).
+    assert_eq!(value["swapFeeBps"], 30);
+    assert_eq!(value["protocolFeeBps"], 2_000);
 }
 
 #[test]
 fn config_account_is_unavailable_when_not_on_chain() {
-    let config_id = compute_config_pda(AMM_PROGRAM);
+    let config_id = config_id();
     let value = decode_config_account(ConfigAccountRequest {
         amm_program_id: amm_program_id(),
         config: default_read(config_id),
@@ -430,7 +513,7 @@ fn swap_plan_uses_the_pool_stored_vaults_not_canonical_order() {
     let token_large = AccountId::new([2; 32]);
     assert!(is_canonical_pair(token_large, token_small)); // large is canonical token_a
 
-    let pool_id = compute_pool_pda(AMM_PROGRAM, token_small, token_large);
+    let pool_id = compute_pool_pda(AMM_PROGRAM, config_id(), token_small, token_large);
     let pool = PoolDefinition {
         definition_token_a_id: token_small, // stored non-canonically (small first)
         definition_token_b_id: token_large,
@@ -440,7 +523,6 @@ fn swap_plan_uses_the_pool_stored_vaults_not_canonical_order() {
         liquidity_pool_supply: 1_000,
         reserve_a: 1_000,
         reserve_b: 1_000,
-        fees: 30,
     };
 
     let holding = AccountId::new([9; 32]);
@@ -448,7 +530,7 @@ fn swap_plan_uses_the_pool_stored_vaults_not_canonical_order() {
         amm_program_id: amm_program_id(),
         token_in_id: account_id_hex(token_small),
         token_out_id: account_id_hex(token_large),
-        config: account_read(compute_config_pda(AMM_PROGRAM), &config_account()),
+        config: account_read(config_id(), &config_account()),
         user_input_holding_id: account_id_hex(holding),
         user_output_holding_id: account_id_hex(holding),
         amount_in: String::from("100"),
@@ -469,6 +551,21 @@ fn swap_plan_uses_the_pool_stored_vaults_not_canonical_order() {
         pool.vault_a_id,
         compute_vault_pda(AMM_PROGRAM, pool_id, token_large)
     );
+    // Slot 8 is the 9th account the guest now requires: the INPUT token's instance-wide
+    // protocol-fee holding PDA. Only the input holding (slot 4) signs; the protocol PDA does not.
+    assert_eq!(plan["accountIds"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        plan["accountIds"][8],
+        account_id_hex(compute_protocol_fee_pda(
+            AMM_PROGRAM,
+            config_id(),
+            token_small
+        ))
+    );
+    assert_eq!(
+        plan["signingRequirements"],
+        json!([false, false, false, false, true, false, false, false, false])
+    );
 }
 
 #[test]
@@ -485,7 +582,7 @@ fn swap_exact_in_plan_missing_pool_fails_closed_with_err() {
         amm_program_id: amm_program_id(),
         token_in_id: account_id_hex(token_a),
         token_out_id: account_id_hex(token_b),
-        config: account_read(compute_config_pda(AMM_PROGRAM), &config_account()),
+        config: account_read(config_id(), &config_account()),
         user_input_holding_id: account_id_hex(holding),
         user_output_holding_id: account_id_hex(holding),
         amount_in: String::from("100"),
@@ -505,7 +602,7 @@ fn swap_exact_out_plan_uses_the_pool_stored_vaults_not_canonical_order() {
     let token_large = AccountId::new([2; 32]);
     assert!(is_canonical_pair(token_large, token_small)); // large is canonical token_a
 
-    let pool_id = compute_pool_pda(AMM_PROGRAM, token_small, token_large);
+    let pool_id = compute_pool_pda(AMM_PROGRAM, config_id(), token_small, token_large);
     let pool = PoolDefinition {
         definition_token_a_id: token_small, // stored non-canonically (small first)
         definition_token_b_id: token_large,
@@ -515,7 +612,6 @@ fn swap_exact_out_plan_uses_the_pool_stored_vaults_not_canonical_order() {
         liquidity_pool_supply: 1_000,
         reserve_a: 1_000,
         reserve_b: 1_000,
-        fees: 30,
     };
 
     let holding = AccountId::new([9; 32]);
@@ -523,7 +619,7 @@ fn swap_exact_out_plan_uses_the_pool_stored_vaults_not_canonical_order() {
         amm_program_id: amm_program_id(),
         token_in_id: account_id_hex(token_small),
         token_out_id: account_id_hex(token_large),
-        config: account_read(compute_config_pda(AMM_PROGRAM), &config_account()),
+        config: account_read(config_id(), &config_account()),
         user_input_holding_id: account_id_hex(holding),
         user_output_holding_id: account_id_hex(holding),
         amount_out: String::from("100"),
@@ -538,5 +634,19 @@ fn swap_exact_out_plan_uses_the_pool_stored_vaults_not_canonical_order() {
     assert_ne!(
         pool.vault_a_id,
         compute_vault_pda(AMM_PROGRAM, pool_id, token_large)
+    );
+    // Slot 8 is the input token's protocol-fee holding PDA (the 9th account); only slot 4 signs.
+    assert_eq!(plan["accountIds"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        plan["accountIds"][8],
+        account_id_hex(compute_protocol_fee_pda(
+            AMM_PROGRAM,
+            config_id(),
+            token_small
+        ))
+    );
+    assert_eq!(
+        plan["signingRequirements"],
+        json!([false, false, false, false, true, false, false, false, false])
     );
 }

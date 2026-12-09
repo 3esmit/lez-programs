@@ -23,11 +23,6 @@ Item {
     // account selectors; refetched when the wallet opens.
     property var holdings: []
 
-    // The AMM's supported fee tiers (backend.feeTiers()) feeding the fee selector.
-    // Program-derived and wallet-independent, so it's fetched once when the backend
-    // becomes available.
-    property var feeTiers: []
-
     // The liquidity token selector rows (backend.resolveTokens()): the app-owned union of
     // configured tokens and persisted-custom tokens. Refetched when the wallet opens/closes
     // (holdingId/balance change) and after a custom token is added.
@@ -38,6 +33,14 @@ Item {
     // A pair handed over from the pool detail view. Held until resolveTokens()
     // has answered, since the handoff can arrive before the selector's rows do.
     property var pendingPair: null
+
+    // Clears the form back to a first-visit state. Called by Main.qml whenever the
+    // page is navigated to, so a previous visit's pair and amounts don't linger.
+    // A pair handed over by selectPair() is applied after this, not before.
+    function resetForm() {
+        root.pendingPair = null
+        form.resetAll()
+    }
 
     // Preselects a pool's pair on the new-position form. Called by Main.qml when
     // the pool detail view's "Add liquidity" button is pressed.
@@ -88,14 +91,6 @@ Item {
             function(err) { console.warn("tokenHoldings error:", err) })
     }
 
-    function refreshFeeTiers() {
-        if (!root.backend || root.runtime === null || root.feeTiers.length > 0)
-            return
-        root.runtime.watch(root.backend.feeTiers(),
-            function(list) { root.feeTiers = list },
-            function(err) { console.warn("feeTiers error:", err) })
-    }
-
     function refreshTokens() {
         if (!root.backend || root.runtime === null)
             return
@@ -141,13 +136,21 @@ Item {
             })
     }
 
-onBackendChanged: { root.refreshHoldings(); root.refreshFeeTiers(); root.refreshTokens() }
-    onRuntimeChanged: { root.refreshHoldings(); root.refreshFeeTiers(); root.refreshTokens() }
-    Component.onCompleted: { root.refreshHoldings(); root.refreshFeeTiers(); root.refreshTokens() }
+onBackendChanged: { root.refreshHoldings(); root.refreshTokens() }
+    onRuntimeChanged: { root.refreshHoldings(); root.refreshTokens() }
+    Component.onCompleted: { root.refreshHoldings(); root.refreshTokens() }
 
     Connections {
         target: root.backend
         function onIsWalletOpenChanged() { root.refreshHoldings(); root.refreshTokens() }
+        // Re-fetch when the registry snapshot refreshes (e.g. a remote list lands).
+        function onRegistryRevisionChanged() { root.refreshTokens() }
+        function onSyncStatusChanged() {
+            if (root.backend && root.backend.syncStatus === "ready") {
+                root.refreshHoldings()
+                root.refreshTokens()
+            }
+        }
     }
 
     readonly property int pageMargin: width < 640 ? 16 : 24
@@ -346,13 +349,14 @@ onBackendChanged: { root.refreshHoldings(); root.refreshFeeTiers(); root.refresh
                     headingText: form.hasPair ? qsTr("Deposit tokens") : qsTr("Select pair")
                     headingDetail: form.hasPair
                                    ? qsTr("Specify the token amounts for your liquidity contribution.")
-                                   : qsTr("Choose two tokens and a fee tier for this position.")
+                                   : qsTr("Choose two tokens for this position.")
                     showRefreshAction: false
                     holdings: root.holdings
-                    feeTiers: root.feeTiers
                     tokens: root.resolvedTokens
                     loadingTokens: root.tokensLoading
                     walletReady: newPositionFlow.walletStateReady
+                                 && root.backend !== null
+                                 && root.backend.isWalletOpen
                     flowState: newPositionFlow.viewState
 
                     onQuoteRequested: function(immediate, quoteRequest) {

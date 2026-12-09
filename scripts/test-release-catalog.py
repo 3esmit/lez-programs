@@ -36,7 +36,9 @@ class ReleaseCatalogTests(unittest.TestCase):
     def test_matrix_expands_to_exact_direct_and_internal_sets(self) -> None:
         components = RELEASE.load_matrix(self.matrix)
         expanded = RELEASE.expand_assets(components, "v1.1.0")
-        self.assertEqual(len(expanded), 24)
+        self.assertEqual(len(expanded), 26)
+        self.assertIn("token_mint_authority.bin", expanded)
+        self.assertIn("token_mint_authority-idl.json", expanded)
         self.assertIn("logos-amm-aarch64-darwin.tar.gz", expanded)
         self.assertIn("standalone-token-aarch64-darwin.tar.gz", expanded)
         self.assertNotIn("amm-api-x86_64-linux.lgx", expanded)
@@ -226,7 +228,7 @@ class ReleaseCatalogTests(unittest.TestCase):
         )
         self.assertFalse(release.exists())
         RELEASE.assemble_release(args)
-        self.assertEqual(len(list(release.iterdir())), 24)
+        self.assertEqual(len(list(release.iterdir())), 26)
 
     def test_standalone_package_rejects_nix_store_leak(self) -> None:
         bundle = self.root / "bundle"

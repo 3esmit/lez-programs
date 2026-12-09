@@ -15,7 +15,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
-PROGRAMS = ("amm", "ata", "stablecoin", "token", "twap_oracle")
+PROGRAMS = ("amm", "ata", "stablecoin", "token", "token_mint_authority", "twap_oracle")
 TAG_PATTERN = re.compile(
     r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
     r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"

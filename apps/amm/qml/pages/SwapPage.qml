@@ -12,9 +12,9 @@ Item {
     // Real backend replica (logos.module("amm_ui")), wired from Main.qml.
     property var backend: null
 
-    // Config-driven token list, loaded from AmmUiBackend::tokenList() (which
-    // reads the TOKENS_CONFIG JSON file — see apps/amm/README.md). Empty
-    // until the backend is ready and the call resolves.
+    // Current registry token snapshot from AmmUiBackend::tokenList() (local,
+    // remote or cache — see apps/amm/README.md). Empty until the backend is
+    // ready and the call resolves, or when no tokens are available.
     property var tokens: []
 
     // The wallet's token holdings (backend.tokenHoldings()), fed to the swap card's
@@ -98,11 +98,17 @@ Item {
             })
     }
 
+    function loadTokens() {
+        if (!root.backend)
+            return
+        logos.watch(root.backend.tokenList(),
+            function(list) { root.tokens = list },
+            function(err) { console.warn("tokenList error:", err) })
+    }
+
     onBackendChanged: {
         if (root.backend) {
-            logos.watch(root.backend.tokenList(),
-                function(list) { root.tokens = list },
-                function(err) { console.warn("tokenList error:", err) })
+            root.loadTokens()
             root.refreshHoldings()
         }
     }
@@ -110,6 +116,12 @@ Item {
     Connections {
         target: root.backend
         function onIsWalletOpenChanged() { root.refreshHoldings() }
+        // Re-fetch when the registry snapshot refreshes (e.g. a remote list lands).
+        function onRegistryRevisionChanged() { root.loadTokens() }
+        function onSyncStatusChanged() {
+            if (root.backend && root.backend.syncStatus === "ready")
+                root.refreshHoldings()
+        }
     }
 
     QtObject {
@@ -226,6 +238,7 @@ Item {
 
         TokenSelectorModal {
             id: tokenModal
+            objectName: "tokenSelectorModal"
             z: 10
             theme: pageTheme
             tokens: root.tokens
@@ -275,9 +288,7 @@ Item {
             summary: swapConfirmationSummary
 
             onConfirmed: function(snapshot) {
-                // The dialog only shows a preview snapshot; the actual
-                // on-chain swap runs here, against SwapCard's live state.
-                swapCard.executeSwap()
+                swapCard.executeSwap(snapshot)
             }
         }
     }

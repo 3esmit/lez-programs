@@ -1,9 +1,21 @@
 {
   description = "LEZ programs — host client modules and FFIs";
 
+  # Fetch the prebuilt lez_core wallet-ffi (and its deps, e.g. `ring`) from the
+  # Logos Cachix instead of compiling locally — CI builds the module on macos-15 +
+  # ubuntu with its native LEZ pin (v0.4.1-interim / v0.2.4 wallet-ffi), so this
+  # hits for both. Building the
+  # wallet-ffi from source fails on Apple Silicon (ring's ARM asm vs the nix
+  # cc-wrapper), so the cache is effectively required on macOS. First `nix build`
+  # prompts to trust this config (or set accept-flake-config = true).
+  nixConfig = {
+    extra-substituters = [ "https://logos-co.cachix.org" ];
+    extra-trusted-public-keys = [
+      "logos-co.cachix.org-1:12K8609ho1pCt0erUQrOrs/KmOuhWq/EhVwhzQRb35E="
+    ];
+  };
+
   inputs = {
-    # The pinned upstream wallet FFI supports Linux and Apple Silicon Darwin.
-    # Keep the root output matrix aligned with those supported targets.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     crane.url = "github:ipetkov/crane";
@@ -17,7 +29,7 @@
     # path or git-remote reference to this repo is needed (see apps/amm/flake.nix
     # history: a `git+file://` URL pointing at a local checkout is
     # machine-specific and not portable).
-    logos-module-builder.url = "github:logos-co/logos-module-builder";
+    logos-module-builder.url = "github:logos-co/logos-module-builder/0.3.3";
 
     # Release bundles use the standalone host and relocation tool already
     # pinned through the Logos module builder graph. Following those inputs
@@ -29,31 +41,44 @@
     # match the metadata.json `dependencies` entry so the builder can resolve it
     # as a module dependency.
     #
-    # Fork of logos-blockchain/logos-execution-zone-module @ d70225ced with the
-    # QtRO serialization fix: send_generic_public_transaction's `instruction` uses
-    # a byte-string IPC type so the args survive the cross-process boundary (at
-    # d70225ced the API already takes program_id_hex instead of program_elf/deps).
-    # See docs/amm-swap-qtro-serialization-bug.md.
-    logos_execution_zone = {
-      url = "github:gravityblast/logos-execution-zone-module?ref=fix/generic-tx-instruction-bstr";
+    # Upstream logos-blockchain/logos-execution-zone-module, pinned to the build
+    # whose transitive logos-execution-zone (wallet-ffi) is v0.2.5-rc2, matching
+    # the local `wallet`/`spel` CLIs and the deployed sequencer.
+    #
+    # The wallet-ffi and the sequencer must agree on the JSON-RPC API, the
+    # wallet-storage schema and the key-derivation domains, so this pin moves with
+    # the deployed sequencer's version. v0.2.5 changed all three: `PrivateKeyHolder`
+    # gained `authorization_secret_key`, so a v0.2.4 wallet-ffi cannot even parse a
+    # storage.json the current CLI wrote ("Failed to load storage"), and the key
+    # domains moved to /LEE-Keys/v1/..., so it would derive different account ids
+    # even if it could. The previous `0.4.1-interim` pin (acf0cd50) was a v0.2.4
+    # wallet-ffi held back deliberately to avoid a Borsh migration; that migration
+    # has since happened, so the reason to hold back is gone.
+    #
+    # This is the module's `main`. Do NOT bump to the newer
+    # `marvin/adapt-ffi-program-kind` branch: its C++ is written against a
+    # POST-v0.2.5-rc2 wallet-ffi (it sets `FfiProgramWithDependencies::self_account_id`
+    # / `self_kind` / `self_program_header` / `self_membership_proof`, which
+    # logos-execution-zone#846 adds and rc2 does not have) while its own flake still
+    # pins rc2, so it does not compile. It becomes the right pin once we move off
+    # rc2; until then `main` is the newest coherent combination.
+    #
+    # (Also builds from the Logos nix cache, so `ring` isn't compiled locally — it
+    # fails under the nix cc-wrapper on Apple Silicon.)
+    lez_core.url = "github:logos-blockchain/logos-execution-zone-module?rev=825d2a41262b9882aa0f9ca837cb03635f7980c2";
 
-      # Override the module's pinned LEZ monorepo (logos-execution-zone) to the
-      # SAME rev the target sequencer runs (415964d7): the wallet client and the
-      # sequencer must agree on the JSON-RPC API, or tx submission fails at
-      # runtime with `MethodNotFound`. 415964d7's wallet_ffi takes a program id
-      # for send_generic_public_transaction, matching the d70225ced module.
-      inputs.logos-execution-zone.url =
-        "github:logos-blockchain/logos-execution-zone?rev=415964d7f9043a1bfe28da8d0e8b3a6f64abb258";
-    };
+    # lez_core's own LEZ pin (v0.2.5-rc2) pre-fetches risc0's recursion zkr from
+    # the risc0-artifacts S3 bucket, which RISC Zero has since made private, so a
+    # from-source wallet-ffi build fails with a 403.
+    lez_core.inputs.logos-execution-zone.url = "github:logos-blockchain/logos-execution-zone?rev=6477ce33c311f82b962daae1583fb647b9894b39";
 
   };
 
   outputs =
     inputs@{ self, nixpkgs, flake-utils, crane, rust-overlay, logos-module-builder,
-      logos-standalone-app, nix-bundle-dir, logos_execution_zone, ... }:
+      logos-standalone-app, nix-bundle-dir, lez_core, ... }:
     let
-      supportedSystems = [ "x86_64-linux" "aarch64-darwin" ];
-      crateOutputs = flake-utils.lib.eachSystem supportedSystems (
+      crateOutputs = flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = import nixpkgs {
@@ -120,10 +145,24 @@
           sourceDir = "modules/token/ffi";
           header = "token_ffi.h";
         };
+
+        oracleFfi = mkHostFfi {
+          package = "oracle_ffi";
+          sourceDir = "modules/oracle/ffi";
+          header = "oracle_ffi.h";
+        };
+
+        stablecoinFfi = mkHostFfi {
+          package = "stablecoin_ffi";
+          sourceDir = "modules/stablecoin/ffi";
+          header = "stablecoin_ffi.h";
+        };
       in
       {
         packages.default = ammFfi;
         packages.amm_ffi = ammFfi;
+        packages.oracle_ffi = oracleFfi;
+        packages.stablecoin_ffi = stablecoinFfi;
         packages.token_ffi = tokenFfi;
       }
     );
@@ -131,7 +170,7 @@
       # The AMM QML UI module (apps/amm). It links no amm_ffi library of its
       # own — the AMM logic lives in the amm_module core module, which the UI
       # depends on (declared in apps/amm/metadata.json, reached via
-      # modules().amm_module in the backend) alongside the logos_execution_zone
+      # modules().amm_module in the backend) alongside the lez_core
       # wallet module.
       appOutputs = logos-module-builder.lib.mkLogosQmlModule {
         src = ./apps/amm;
@@ -233,12 +272,10 @@
       # and `appOutputs.packages.<sys>.default` (the UI launcher and its
       # bundle, respectively) are renamed to `amm-ui`; no `default` survives
       # for either attribute set.
-      filterSystems = output:
-        builtins.mapAttrs (system: _: output.${system} or { }) crateOutputs.packages;
-      appApps = filterSystems (appOutputs.apps or { });
-      appPkgs = filterSystems (appOutputs.packages or { });
-      tokenAppApps = filterSystems (tokenAppOutputs.apps or { });
-      tokenAppPkgs = filterSystems (tokenAppOutputs.packages or { });
+      appApps = appOutputs.apps or { };
+      appPkgs = appOutputs.packages or { };
+      tokenAppApps = tokenAppOutputs.apps or { };
+      tokenAppPkgs = tokenAppOutputs.packages or { };
 
       # Keep the token UI's Basecamp install artifacts addressable after the
       # core token module is merged into the same package set. Both builders
@@ -265,8 +302,8 @@
       # AMM core module (modules/amm): the AMM business logic as a headless
       # `core` Logos module. It links the amm_ffi crate (the transport-
       # independent AMM brain, resolved via `self`) and depends on the
-      # logos_execution_zone wallet module (declared in modules/amm/metadata.json,
-      # reached via modules().logos_execution_zone in the impl). Exposed as the
+      # lez_core wallet module (declared in modules/amm/metadata.json,
+      # reached via modules().lez_core in the impl). Exposed as the
       # `amm-module` package; no UI/app output.
       ammModuleOutputs = logos-module-builder.lib.mkLogosModule {
         src = ./modules/amm;
@@ -275,18 +312,26 @@
         externalLibInputs = {
           amm_ffi = { input = self; packages.default = "amm_ffi"; };
         };
+        tests = {
+          dir = ./modules/amm/tests;
+          # The mock suite supplies its own stubs; the second suite links the real FFI.
+          mockCLibs = [ ];
+          extraCmakeFlags = [ "-DAMM_REAL_FFI_TESTS=ON" ];
+        };
       };
       ammModulePkgs = ammModuleOutputs.packages or { };
 
       # Alias the AMM core module's Basecamp install artifacts (explicit
-      # `amm-module-lgx` / `amm-module-install`), same collision reason as the
-      # token module aliases below.
+      # `amm-module-lgx{,-portable}` / `amm-module-install{,-portable}`), same
+      # collision reason as the token module aliases below. The portable variants
+      # are the ones you distribute (self-contained, no /nix/store refs).
       ammModuleAliases = builtins.mapAttrs (
         system: attrs:
         (if attrs ? lgx then { amm-module-lgx = attrs.lgx; } else { })
         // (if attrs ? lgx-portable then { amm-module-lgx-portable = attrs.lgx-portable; } else { })
         // (if attrs ? install then { amm-module-install = attrs.install; } else { })
         // (if attrs ? install-portable then { amm-module-install-portable = attrs.install-portable; } else { })
+        // (if attrs ? unit-tests then { amm-module-tests = attrs.unit-tests; } else { })
       ) ammModulePkgs;
 
       # Token core module (modules/token): complete Token Program inspection
@@ -308,15 +353,75 @@
 
       # Alias the token core module's Basecamp install artifacts. The bare
       # `lgx` / `install` attrs collide across builders in the merged package
-      # set (last write wins), so expose an explicit `token-module-lgx` /
-      # `token-module-install` that resolves unambiguously.
+      # set (last write wins), so expose an explicit `token-module-lgx{,-portable}`
+      # / `token-module-install{,-portable}` that resolves unambiguously. The
+      # portable variants are the ones you distribute.
       tokenModuleAliases = builtins.mapAttrs (
         system: attrs:
         (if attrs ? lgx then { token-module-lgx = attrs.lgx; } else { })
         // (if attrs ? lgx-portable then { token-module-lgx-portable = attrs.lgx-portable; } else { })
         // (if attrs ? install then { token-module-install = attrs.install; } else { })
         // (if attrs ? install-portable then { token-module-install-portable = attrs.install-portable; } else { })
+        // (if attrs ? unit-tests then { token-module-tests = attrs.unit-tests; } else { })
       ) tokenModulePkgs;
+
+      # Stablecoin core module (modules/stablecoin): singleton discovery,
+      # ProtocolParameters decoding, and InitializeProgram orchestration. Rust
+      # owns the exact codecs and plan; the module reuses logos_execution_zone
+      # for live reads and submission.
+      stablecoinModuleOutputs = logos-module-builder.lib.mkLogosModule {
+        src = ./modules/stablecoin;
+        configFile = ./modules/stablecoin/metadata.json;
+        flakeInputs = inputs;
+        externalLibInputs = {
+          stablecoin_ffi = { input = self; packages.default = "stablecoin_ffi"; };
+        };
+        tests = {
+          dir = ./modules/stablecoin/tests;
+          # Keep the existing mock suite and also build the real-FFI journey
+          # target declared by the test CMake file.
+          mockCLibs = [ ];
+          extraCmakeFlags = [ "-DSTABLECOIN_REAL_FFI_TESTS=ON" ];
+        };
+      };
+      stablecoinModulePkgs = stablecoinModuleOutputs.packages or { };
+
+      # Preserve module-specific names for install artifacts and tests; bare
+      # builder names collide when several core modules share one root flake.
+      stablecoinModuleAliases = builtins.mapAttrs (
+        system: attrs:
+        (if attrs ? lgx then { stablecoin-module-lgx = attrs.lgx; } else { })
+        // (if attrs ? lgx-portable then { stablecoin-module-lgx-portable = attrs.lgx-portable; } else { })
+        // (if attrs ? install then { stablecoin-module-install = attrs.install; } else { })
+        // (if attrs ? install-portable then { stablecoin-module-install-portable = attrs.install-portable; } else { })
+        // (if attrs ? unit-tests then { stablecoin-module-tests = attrs.unit-tests; } else { })
+      ) stablecoinModulePkgs;
+
+      # Headless oracle discovery and shared transaction transport.
+      oracleModuleOutputs = logos-module-builder.lib.mkLogosModule {
+        src = ./modules/oracle;
+        configFile = ./modules/oracle/metadata.json;
+        flakeInputs = inputs;
+        externalLibInputs = {
+          oracle_ffi = { input = self; packages.default = "oracle_ffi"; };
+        };
+        tests = {
+          dir = ./modules/oracle/tests;
+          mockCLibs = [ "oracle_ffi" ];
+        };
+      };
+      oracleModulePkgs = oracleModuleOutputs.packages or { };
+
+      # Preserve module-specific names for install artifacts and tests; bare
+      # builder names collide when several core modules share one root flake.
+      oracleModuleAliases = builtins.mapAttrs (
+        system: attrs:
+        (if attrs ? lgx then { oracle-module-lgx = attrs.lgx; } else { })
+        // (if attrs ? lgx-portable then { oracle-module-lgx-portable = attrs.lgx-portable; } else { })
+        // (if attrs ? install-portable then { oracle-module-install-portable = attrs.install-portable; } else { })
+        // (if attrs ? install then { oracle-module-install = attrs.install; } else { })
+        // (if attrs ? unit-tests then { oracle-module-tests = attrs.unit-tests; } else { })
+      ) oracleModulePkgs;
 
       # Relocatable standalone app roots. The builder's host package supplies
       # the shell, while the matching UI/core/wallet install trees are copied
@@ -331,8 +436,8 @@
           };
           standaloneHost =
             (logos-standalone-app.packages.${system} or { }).default;
-          executionZonePkgs =
-            (logos_execution_zone.packages.${system} or { });
+          walletPkgs =
+            (lez_core.packages.${system} or { });
           stage = pkgs.runCommand "${product}-standalone-stage" { } ''
             mkdir -p "$out/bin" "$out/lib" "$out/modules" "$out/plugins"
             cp -a ${standaloneHost}/lib/. "$out/lib/"
@@ -344,12 +449,12 @@
             cp -a ${uiInstall}/plugins/. "$out/plugins/"
             cp -a ${moduleInstall}/modules/. "$out/modules/"
             chmod -R u+w "$out"
-            cp -a ${executionZonePkgs.install-portable}/modules/. "$out/modules/"
+            cp -a ${walletPkgs.install-portable}/modules/. "$out/modules/"
             cat > "$out/bin/logos-standalone-app" <<'HOST_LAUNCHER'
             #!/bin/sh
             set -eu
             root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-            export QML_IMPORT_PATH="$root/lib''${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
+            export QML_IMPORT_PATH="$root/plugins/${product}_ui:$root/lib''${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
             export QML2_IMPORT_PATH="$QML_IMPORT_PATH"
             exec "$root/bin/logos-standalone-app.bin" "$@"
             HOST_LAUNCHER
@@ -358,8 +463,6 @@
             #!/bin/sh
             set -eu
             root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-            export QML_IMPORT_PATH="$root/lib''${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
-            export QML2_IMPORT_PATH="$QML_IMPORT_PATH"
             exec "$root/bin/logos-standalone-app" \
               --plugin "$root/plugins/${product}_ui" \
               --modules-dir "$root/modules" "$@"
@@ -377,8 +480,8 @@
           warnOnBinaryData = true;
         };
 
-      standalonePackages = builtins.mapAttrs (
-        system: _:
+      standalonePackages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-darwin" ] (
+        system:
         {
           standalone-amm-bundle = mkStandaloneBundle {
             inherit system;
@@ -393,7 +496,7 @@
             moduleInstall = tokenModulePkgs.${system}.install-portable;
           };
         }
-      ) crateOutputs.packages;
+      );
 
       # Wrap the app launcher to export DYLD_FALLBACK_LIBRARY_PATH pointing at the
       # amm_ffi lib. The logos module builder links the plugin against
@@ -415,7 +518,6 @@
         app // {
           program = "${pkgs.writeShellScript "run-amm-ui" ''
             export DYLD_FALLBACK_LIBRARY_PATH="${ammFfi}/lib''${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-            export QML_IMPORT_PATH="${moduleDir}/lib''${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
             exec ${app.program} "$@"
           ''}";
         };
@@ -442,7 +544,6 @@
         in
         app // {
           program = "${pkgs.writeShellScript "run-token-ui" ''
-            export QML_IMPORT_PATH="${moduleDir}/lib''${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
             exec ${app.program} "$@"
           ''}";
         };
@@ -468,7 +569,10 @@
           ammModAliasPkgs = ammModuleAliases.${system} or { };
           tokenModSysPkgs = tokenModulePkgs.${system} or { };
           tokenModAliasPkgs = tokenModuleAliases.${system} or { };
-          standaloneSysPkgs = standalonePackages.${system} or { };
+          oracleModSysPkgs = oracleModulePkgs.${system} or { };
+          oracleModAliasPkgs = oracleModuleAliases.${system} or { };
+          stablecoinModSysPkgs = stablecoinModulePkgs.${system} or { };
+          stablecoinModAliasPkgs = stablecoinModuleAliases.${system} or { };
         in
         (builtins.removeAttrs cratePkgs [ "default" ])
         // (builtins.removeAttrs appSysPkgs [ "default" ])
@@ -483,14 +587,41 @@
         // (builtins.removeAttrs tokenModSysPkgs [ "default" ])
         // (if tokenModSysPkgs ? default then { token-module = tokenModSysPkgs.default; } else { })
         // tokenModAliasPkgs
-        // standaloneSysPkgs
+        // (builtins.removeAttrs stablecoinModSysPkgs [ "default" ])
+        // (if stablecoinModSysPkgs ? default then { stablecoin-module = stablecoinModSysPkgs.default; } else { })
+        // stablecoinModAliasPkgs
+        // (builtins.removeAttrs oracleModSysPkgs [ "default" ])
+        // (if oracleModSysPkgs ? default then { oracle-module = oracleModSysPkgs.default; } else { })
+        // oracleModAliasPkgs
+        // (standalonePackages.${system} or { })
       ) crateOutputs.packages;
+      # Toolchain for scripts/test-apps.sh. A mkShell (unlike `nix shell`) runs the
+      # setup hooks, so CMake finds every input, including the OpenGL that Qt Gui
+      # requires on Linux.
+      mergedDevShells = builtins.mapAttrs (
+        system: shells:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        shells // {
+          app-tests = pkgs.mkShell {
+            packages = with pkgs; [
+              qt6.qtbase
+              qt6.qtdeclarative
+              qt6.qtsvg
+              qt6.qtremoteobjects
+              libGL
+              cmake
+              ninja
+            ];
+          };
+        }
+      ) (appOutputs.devShells or { });
     in
-    (builtins.removeAttrs appOutputs [ "apps" "packages" "checks" "devShells" ])
+    (builtins.removeAttrs appOutputs [ "apps" "packages" "devShells" ])
     // {
       apps = mergedApps;
       packages = mergedPackages;
-      checks = if appOutputs ? checks then filterSystems appOutputs.checks else { };
-      devShells = if appOutputs ? devShells then filterSystems appOutputs.devShells else { };
+      devShells = mergedDevShells;
     };
 }

@@ -39,14 +39,16 @@ public slots:
     QString createNewDefault(QString password) override;
     QString createNew(QString configPath, QString storagePath, QString password) override;
     bool openExisting() override;
+    void cancelSync() override;
     void disconnectWallet() override;
+    bool setFeePayer(QString accountId) override;
 
     QVariantMap tokenProgramInfo() override;
     QVariantMap inspectDefinition(QString definitionId) override;
     QVariantMap inspectHolding(QString holdingId) override;
     QVariantMap inspectMetadata(QString metadataId) override;
     QVariantMap walletTokenAccounts() override;
-    QVariantList walletDefinitions() override;
+    QVariantMap walletDefinitions() override;
 
     QVariantMap createFungible(QString definitionTargetId, QString holdingTargetId,
                                QString name, QString totalSupplyRaw,
@@ -80,6 +82,7 @@ public slots:
 private:
     void syncWalletState();
     QVariantMap walletUnavailable() const;
+    QVariantMap submitBlocked() const;
     QVariantMap refreshAfterSubmit(QVariantMap result);
 
     LogosAPI* m_logosAPI;

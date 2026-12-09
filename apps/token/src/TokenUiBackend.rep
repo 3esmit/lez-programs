@@ -15,6 +15,20 @@ class TokenUiBackend
     // Whether the configured sequencer answered the last reachability probe.
     // Defaults true so the UI doesn't flash a warning before the first check.
     PROP(bool sequencerReachable READONLY)
+    // Funded public wallet account that pays every submit's fee (LEZ charges
+    // public transactions). Empty when none is funded; submits then fail with
+    // fee_payer_required. Defaults to the best-funded account.
+    PROP(QString feePayerId READONLY)
+    // Wallet startup and refresh state. `initialSync` blocks use of a newly
+    // opened or created wallet until its first snapshot completes; background
+    // refreshes retain the last usable wallet state.
+    PROP(QString syncStatus READONLY)
+    PROP(QString syncError READONLY)
+    PROP(bool initialSync READONLY)
+    PROP(bool syncProgressKnown READONLY)
+    PROP(int syncCurrentBlock READONLY)
+    PROP(int syncTargetBlock READONLY)
+    PROP(int syncRemainingBlocks READONLY)
 
     // Account management
     SLOT(QString createAccountPublic())
@@ -35,16 +49,21 @@ class TokenUiBackend
     SLOT(bool openExisting())
     // Close this app's wallet view (lock); does not delete the wallet and, in
     // Basecamp, does not close the wallet other apps share.
+    SLOT(void cancelSync())
     SLOT(void disconnectWallet())
+    // Pick the fee payer (persisted per app). False unless it is a funded
+    // public account in the open wallet.
+    SLOT(bool setFeePayer(QString accountId))
 
     // Token Program reads. walletDefinitions() joins the module's account
-    // discovery and inspect calls into the record shape consumed by QML.
+    // discovery and inspect calls into the record shape consumed by QML:
+    // { status: "ok", definitions } or { status: "error", error }.
     SLOT(QVariantMap tokenProgramInfo())
     SLOT(QVariantMap inspectDefinition(QString definitionId))
     SLOT(QVariantMap inspectHolding(QString holdingId))
     SLOT(QVariantMap inspectMetadata(QString metadataId))
     SLOT(QVariantMap walletTokenAccounts())
-    SLOT(QVariantList walletDefinitions())
+    SLOT(QVariantMap walletDefinitions())
 
     // Token Program creation surface. Raw amounts remain decimal strings so
     // QML never narrows u128 values through a JavaScript number.
