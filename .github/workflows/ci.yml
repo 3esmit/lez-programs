@@ -103,6 +103,7 @@ jobs:
         run: cargo test ${{ matrix.test_crates }}
 
       - name: Check IDL is up to date
+        if: matrix.has_idl
         run: |
           make idl PROGRAM=${{ matrix.name }}
           if [ -n "$(git status --porcelain -- artifacts/)" ]; then

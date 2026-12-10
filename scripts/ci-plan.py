@@ -49,8 +49,22 @@ def program(name, *deps):
         "name": name,
         "crates": f"-p {name}_core -p {name}_program -p {methods}",
         "test_crates": f"-p {name}_core -p {name}_program",
+        "has_idl": True,
         "paths": [f"programs/{name}/", f"artifacts/{name}-idl.json", *PROGRAM_SHARED]
         + [f"programs/{d}/core/" for d in deps],
+    }
+
+
+def guest_program(name, *shared_crates):
+    """A standalone guest with an embedding methods crate and a raw Borsh interface."""
+    methods = name.replace("_", "-") + "-methods"
+    return {
+        "kind": "program",
+        "name": name,
+        "crates": " ".join(f"-p {crate}" for crate in (*shared_crates, methods)),
+        "test_crates": f"--manifest-path programs/{name}/methods/guest/Cargo.toml",
+        "has_idl": False,
+        "paths": [f"programs/{name}/", *PROGRAM_SHARED],
     }
 
 
@@ -68,6 +82,8 @@ def app(name, *paths):
 
 
 COMPONENTS = [
+    guest_program("mixed_counter"),
+    guest_program("private_inbox", "private_inbox_core"),
     program("token"),
     program("nft"),
     program("twap_oracle"),

@@ -2259,6 +2259,8 @@ dependencies = [
  "mixed-counter-methods",
  "nft-methods",
  "nft_core",
+ "private-inbox-methods",
+ "private_inbox_core",
  "programs",
  "stablecoin-methods",
  "stablecoin_core",
@@ -2972,6 +2974,22 @@ dependencies = [
  "fixed-hash",
  "impl-codec",
  "uint",
+]
+
+[[package]]
+name = "private-inbox-methods"
+version = "0.1.0"
+dependencies = [
+ "risc0-build",
+ "risc0-zkvm",
+]
+
+[[package]]
+name = "private_inbox_core"
+version = "0.1.0"
+dependencies = [
+ "borsh",
+ "lee_core",
 ]
 
 [[package]]

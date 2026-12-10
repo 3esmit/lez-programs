@@ -1,0 +1,12 @@
+[package]
+name = "private_inbox_core"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+[dependencies]
+borsh = { workspace = true }
+# The guest also builds this crate, without the workspace's host feature.
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
