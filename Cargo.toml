@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "programs/mixed_counter/methods",
+    "programs/private_inbox/core",
+    "programs/private_inbox/methods",
     "programs/token/core",
     "programs/token",
     "programs/token/methods",
@@ -36,6 +38,7 @@ members = [
 exclude = [
     "programs/mixed_counter/methods/guest",
     "programs/mixed_counter/client",
+    "programs/private_inbox/methods/guest",
     "programs/integration_tests/methods/guest",
     "programs/token/methods/guest",
     "programs/nft/methods/guest",

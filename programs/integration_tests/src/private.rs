@@ -238,6 +238,19 @@ impl<'a> PrivateCall<'a> {
         state: &mut V03State,
         programs: &[(AccountId, &'static [u8])],
     ) -> Result<(), LeeError> {
+        let tx = self.prove(state, programs)?;
+        state.transition_from_privacy_preserving_transaction(&tx, 1, 0)
+    }
+
+    /// Builds the transaction so a test can change the public state or height before settlement.
+    ///
+    /// # Errors
+    /// Returns the execution or proving failure if the call cannot be proven.
+    pub fn prove(
+        self,
+        state: &V03State,
+        programs: &[(AccountId, &'static [u8])],
+    ) -> Result<PrivacyPreservingTransaction, LeeError> {
         let Self {
             root,
             private,
@@ -337,11 +350,7 @@ impl<'a> PrivateCall<'a> {
             .collect();
         let message = Message::from_circuit_output(nonces, output);
         let witness_set = privacy_witness_for(&message, proof, &signers);
-        state.transition_from_privacy_preserving_transaction(
-            &PrivacyPreservingTransaction::new(message, witness_set),
-            1,
-            0,
-        )
+        Ok(PrivacyPreservingTransaction::new(message, witness_set))
     }
 }
 

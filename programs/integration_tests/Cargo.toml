@@ -74,9 +74,15 @@ programs = { git = "https://github.com/logos-blockchain/logos-execution-zone.git
 
 [dev-dependencies]
 mixed-counter-methods = { path = "../mixed_counter/methods" }
+private_inbox_core = { path = "../private_inbox/core" }
+private-inbox-methods = { path = "../private_inbox/methods" }
 # `MAX_GAS_EXEC`: the cap on a transaction's `gas_limit`, for the cycle measurements.
 fee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
 
 [[test]]
 name = "mixed_counter"
 path = "tests/mixed_counter.rs"
+
+[[test]]
+name = "private_inbox"
+path = "tests/private_inbox.rs"

@@ -64,6 +64,18 @@ pub fn submit(
     signers: &[&TestSigner],
     message: &impl BorshSerialize,
 ) -> Result<Vec<TransactionEvent>, LeeError> {
+    submit_at(state, root, declared, signers, message, 1)
+}
+
+/// Submits at the specified inclusion height so tests can exercise block validity windows.
+pub fn submit_at(
+    state: &mut V03State,
+    root: Actor,
+    declared: &[Actor],
+    signers: &[&TestSigner],
+    message: &impl BorshSerialize,
+    block_id: u64,
+) -> Result<Vec<TransactionEvent>, LeeError> {
     let nonces = signers
         .iter()
         .map(|signer| {
@@ -78,7 +90,7 @@ pub fn submit(
     let tx =
         Message::try_new(root, declared, nonces, message).expect("the transaction message encodes");
     let witness_set = witness_for(&tx, signers);
-    state.transition_from_public_transaction(&PublicTransaction::new(tx, witness_set), 1, 0)
+    state.transition_from_public_transaction(&PublicTransaction::new(tx, witness_set), block_id, 0)
 }
 
 /// A test signer: a public account's secret, its key rotating with every nonce; `byte` picks it.
